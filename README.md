@@ -117,9 +117,9 @@ needed). See `scripts/install.sh` for a one-line build-and-register.
 
 Built and verified end-to-end against the real `iso20022` repo (CLI +
 MCP smoke tests) and against the much larger `rattle/rattle` compiler
-repo itself as a genuine stress test — not a toy benchmark: 246,550
-symbols and 7.9 million distinct (definition, referenced name) pairs,
-under active memory monitoring. Peak RSS is ~560MB cold and ~450MB warm.
+repo itself as a genuine stress test — not a toy benchmark: 257,494
+symbols and 8.1 million distinct (definition, referenced name) pairs,
+under active memory monitoring. Peak RSS is ~570MB cold and ~450MB warm.
 A cold (re)index takes ~10 seconds; a warm one (nothing changed since last
 run) ~2 seconds — `revindex.bin` is loaded (its small header only), not
 rebuilt, and `cache.bin` isn't rewritten either. Hand-rolled
