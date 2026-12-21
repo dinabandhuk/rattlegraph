@@ -26,11 +26,76 @@ pub struct Symbol {
     pub signature: String,
 }
 
+/// Holds every raw call site, grouped two ways, but resolves none of them up front.
+///
+/// A repo of millions of lines can have tens of millions of call sites; resolving every one of
+/// them into a scope-checked edge *for every symbol in the repo*, on every query, regardless of
+/// which symbol the query actually asked about, is what previously made memory scale with the
+/// whole repo instead of with the question being asked. `callers_of`/`callees_of` below resolve
+/// on demand, touching only the one symbol's own raw calls (`calls_by_caller`) or the raw calls
+/// that merely *mention* its name anywhere (`calls_by_name`, still unresolved candidates) --
+/// never the full cross product. Peak memory is bounded by the raw call count once (same data,
+/// held twice, grouped two ways), not by resolved-edge count times repo size.
 pub struct Graph {
     pub symbols: Vec<Symbol>,
     pub by_name: HashMap<String, Vec<usize>>,
-    pub callers_of: HashMap<usize, Vec<usize>>,
-    pub callees_of: HashMap<usize, Vec<usize>>,
+    by_crate_name: HashMap<(String, String), Vec<usize>>,
+    calls_by_caller: HashMap<usize, Vec<(u32, Option<u32>)>>,
+    calls_by_name: HashMap<u32, Vec<(usize, Option<u32>)>>,
+    interner: Interner,
+}
+
+impl Graph {
+    /// Total raw call sites indexed -- cheap (just summed vec lengths), unlike a resolved edge
+    /// count, which would require resolving every call site in the repo just to report a number.
+    pub fn raw_call_count(&self) -> usize {
+        self.calls_by_caller.values().map(|v| v.len()).sum()
+    }
+
+    /// Symbols `idx` calls, scope-resolved. Only ever looks at `idx`'s own call sites (typically
+    /// a handful) -- never the rest of the repo.
+    pub fn callees_of(&self, idx: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        if let Some(calls) = self.calls_by_caller.get(&idx) {
+            for &(name_id, qualifier_id) in calls {
+                let name = self.interner.resolve(name_id);
+                let qualifier = qualifier_id.map(|q| self.interner.resolve(q));
+                out.extend(resolve_callees(&self.by_name, &self.by_crate_name, &self.symbols, idx, name, qualifier));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Symbols that call `idx`, scope-resolved. Looks only at call sites that raw-reference
+    /// `idx`'s own name (via `calls_by_name`) -- bounded by how common that one name is, not by
+    /// the repo's total call count -- then applies the same scope check each candidate would get
+    /// from `callees_of`, keeping only the ones that actually resolve to `idx`.
+    pub fn callers_of(&self, idx: usize) -> Vec<usize> {
+        let name = &self.symbols[idx].name;
+        let name_id = match self.interner.lookup(name) {
+            Some(id) => id,
+            None => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        if let Some(candidates) = self.calls_by_name.get(&name_id) {
+            for &(caller_idx, qualifier_id) in candidates {
+                if caller_idx == idx {
+                    continue;
+                }
+                let qualifier = qualifier_id.map(|q| self.interner.resolve(q));
+                let resolved =
+                    resolve_callees(&self.by_name, &self.by_crate_name, &self.symbols, caller_idx, name, qualifier);
+                if resolved.contains(&idx) {
+                    out.push(caller_idx);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 struct Discovered {
@@ -198,82 +263,6 @@ fn resolve_callees(
     }
 }
 
-/// One call site, already attributed to its (global) caller symbol index -- resolving it needs
-/// no file access at all, only the indices built below. `name`/`qualifier` are interned ids
-/// (Copy, 4-9 bytes), not owned or even borrowed Strings: with calls potentially numbering in
-/// the tens of millions on a large repo, giving each one its own String-sized representation at
-/// all -- clone or not -- was the dominant memory cost.
-#[derive(Clone, Copy)]
-struct GlobalCall {
-    caller_idx: usize,
-    name: u32,
-    qualifier: Option<u32>,
-}
-
-/// Resolves every call in `calls` against the current symbol index. Pure in-memory: by the time
-/// this runs, every file has already contributed its calls (fresh or from cache), so nothing
-/// here ever touches the filesystem -- a cache hit for a file means its calls are *never*
-/// re-read or re-scanned, not just never re-parsed for anchors.
-fn build_edges(
-    symbols: &[Symbol],
-    by_name: &HashMap<String, Vec<usize>>,
-    calls: &[GlobalCall],
-    interner: &Interner,
-) -> (HashMap<usize, Vec<usize>>, HashMap<usize, Vec<usize>>) {
-    // Secondary index for O(1) qualifier/same-crate lookups in `resolve_callees`, instead of a
-    // linear filter over every same-named candidate per call site -- the latter is fine at this
-    // repo's scale but turns into a multi-hour hang on a large one once a name as common as
-    // `new` or `check` has thousands of candidates and thousands of call sites.
-    let mut by_crate_name: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    for (idx, sym) in symbols.iter().enumerate() {
-        let leaf = crate_leaf(&sym.crate_name).to_lowercase();
-        by_crate_name.entry((leaf, sym.name.clone())).or_insert_with(Vec::new).push(idx);
-    }
-    let by_crate_name = &by_crate_name;
-
-    let workers = worker_count(calls.len());
-    let chunk_size = ((calls.len() + workers - 1) / workers.max(1)).max(1);
-
-    let edge_lists: Vec<Vec<(usize, usize)>> = thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for chunk in calls.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                let mut local_edges: Vec<(usize, usize)> = Vec::new();
-                for call in chunk {
-                    let name = interner.resolve(call.name);
-                    let qualifier = call.qualifier.map(|q| interner.resolve(q));
-                    for callee in resolve_callees(by_name, by_crate_name, symbols, call.caller_idx, name, qualifier) {
-                        local_edges.push((call.caller_idx, callee));
-                    }
-                }
-                local_edges
-            }));
-        }
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
-    });
-
-    let mut callees_of: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut callers_of: HashMap<usize, Vec<usize>> = HashMap::new();
-    for local in edge_lists {
-        for (caller, callee) in local {
-            callees_of.entry(caller).or_insert_with(Vec::new).push(callee);
-            callers_of.entry(callee).or_insert_with(Vec::new).push(caller);
-        }
-    }
-    // Each (caller, callee) pair may have been pushed once per matching call site (e.g. the same
-    // function called twice, or an ambiguous fallback contributing the same candidate from two
-    // different call sites) -- dedup once here rather than per-caller during the parallel pass.
-    for v in callees_of.values_mut() {
-        v.sort_unstable();
-        v.dedup();
-    }
-    for v in callers_of.values_mut() {
-        v.sort_unstable();
-        v.dedup();
-    }
-    (callers_of, callees_of)
-}
-
 /// Builds the graph for `root`, reusing `.rattlegraph/cache.bin` for any file whose mtime and
 /// size haven't changed, re-parsing only what has (in parallel), and writing the cache back.
 /// Cheap enough to call before every query, so the index is always fresh with no file watcher.
@@ -303,9 +292,15 @@ pub fn build_graph_cached(root: &Path) -> Graph {
 
     let mut new_cache: cache::Cache = HashMap::with_capacity(discovered.len());
     let mut symbols: Vec<Symbol> = Vec::new();
-    // `RawCall` is now just two small ids (Copy), so building `global_calls` needs no clone and
-    // no deferred borrowing pass -- unlike when it held owned/borrowed Strings.
-    let mut global_calls: Vec<GlobalCall> = Vec::new();
+    // Grouped two ways directly, instead of a flat list later resolved for every symbol in the
+    // repo: `calls_by_caller` answers "what does symbol X call" (its own call sites only),
+    // `calls_by_name` answers "what raw-references this name anywhere" (the unresolved
+    // candidate set for "who calls X", still scope-checked lazily per query in `Graph::callers_of`).
+    // Same total entries as a flat list would hold -- building them this way, instead of as a
+    // flat Vec resolved into per-symbol edge maps for every symbol up front, is what lets a
+    // query touch only the one symbol it's actually about.
+    let mut calls_by_caller: HashMap<usize, Vec<(u32, Option<u32>)>> = HashMap::new();
+    let mut calls_by_name: HashMap<u32, Vec<(usize, Option<u32>)>> = HashMap::new();
     let mut changed = false;
 
     for (idx, file) in discovered.iter().enumerate() {
@@ -330,11 +325,9 @@ pub fn build_graph_cached(root: &Path) -> Graph {
             });
         }
         for call in &calls {
-            global_calls.push(GlobalCall {
-                caller_idx: base + call.caller_index as usize,
-                name: call.name,
-                qualifier: call.qualifier,
-            });
+            let caller_idx = base + call.caller_index as usize;
+            calls_by_caller.entry(caller_idx).or_insert_with(Vec::new).push((call.name, call.qualifier));
+            calls_by_name.entry(call.name).or_insert_with(Vec::new).push((caller_idx, call.qualifier));
         }
         new_cache.insert(
             file.relative.clone(),
@@ -358,16 +351,19 @@ pub fn build_graph_cached(root: &Path) -> Graph {
     }
 
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(symbols.len());
+    let mut by_crate_name: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (idx, sym) in symbols.iter().enumerate() {
         by_name.entry(sym.name.clone()).or_insert_with(Vec::new).push(idx);
+        let leaf = crate_leaf(&sym.crate_name).to_lowercase();
+        by_crate_name.entry((leaf, sym.name.clone())).or_insert_with(Vec::new).push(idx);
     }
-
-    let (callers_of, callees_of) = build_edges(&symbols, &by_name, &global_calls, &interner);
 
     Graph {
         symbols,
         by_name,
-        callers_of,
-        callees_of,
+        by_crate_name,
+        calls_by_caller,
+        calls_by_name,
+        interner,
     }
 }

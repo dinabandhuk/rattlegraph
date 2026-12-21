@@ -55,7 +55,7 @@ fn tools_list_result() -> Json {
         ("name".to_string(), Json::str("rattlegraph_status")),
         (
             "description".to_string(),
-            Json::str("Report how many symbols, distinct names, and call edges are currently indexed."),
+            Json::str("Report how many symbols, distinct names, and raw call sites are currently indexed."),
         ),
         (
             "inputSchema".to_string(),
@@ -83,24 +83,26 @@ fn text_result(text: String) -> Json {
 
 fn explore_text(graph: &Graph, name: &str) -> String {
     let idxs = match graph.by_name.get(name) {
-        Some(v) => v,
+        Some(v) => v.clone(),
         None => return format!("no symbol named `{}`", name),
     };
     let mut out = String::new();
-    for &idx in idxs {
+    for idx in idxs {
         let sym = &graph.symbols[idx];
         out.push_str(&format!(
             "{} [{}]  {}:{}  (crate {})\n    {}\n",
             sym.name, sym.kind, sym.file, sym.line, sym.crate_name, sym.signature.trim()
         ));
-        if let Some(callers) = graph.callers_of.get(&idx) {
+        let callers = graph.callers_of(idx);
+        if !callers.is_empty() {
             out.push_str("  called by:");
             for &c in callers.iter().take(20) {
                 out.push_str(&format!(" {}({}:{})", graph.symbols[c].name, graph.symbols[c].file, graph.symbols[c].line));
             }
             out.push('\n');
         }
-        if let Some(callees) = graph.callees_of.get(&idx) {
+        let callees = graph.callees_of(idx);
+        if !callees.is_empty() {
             out.push_str("  calls:");
             for &c in callees.iter().take(20) {
                 out.push_str(&format!(" {}", graph.symbols[c].name));
@@ -133,12 +135,11 @@ fn search_text(graph: &Graph, query: &str) -> String {
 }
 
 fn status_text(graph: &Graph) -> String {
-    let edge_count: usize = graph.callees_of.values().map(|v| v.len()).sum();
     format!(
-        "symbols: {}\ndistinct names: {}\ncall edges: {}",
+        "symbols: {}\ndistinct names: {}\nraw call sites: {}",
         graph.symbols.len(),
         graph.by_name.len(),
-        edge_count
+        graph.raw_call_count()
     )
 }
 

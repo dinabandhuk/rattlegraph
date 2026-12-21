@@ -18,32 +18,33 @@ mod parse;
 use graph::Graph;
 
 fn cmd_status(graph: &Graph) {
-    let edge_count: usize = graph.callees_of.values().map(|v| v.len()).sum();
     println!("symbols: {}", graph.symbols.len());
     println!("distinct names: {}", graph.by_name.len());
-    println!("call edges: {}", edge_count);
+    println!("raw call sites: {}", graph.raw_call_count());
 }
 
 fn cmd_explore(graph: &Graph, name: &str) {
     let idxs = match graph.by_name.get(name) {
-        Some(v) => v,
+        Some(v) => v.clone(),
         None => {
             println!("no symbol named `{}`", name);
             return;
         }
     };
-    for &idx in idxs {
+    for idx in idxs {
         let sym = &graph.symbols[idx];
         println!("{} [{}]  {}:{}  (crate {})", sym.name, sym.kind, sym.file, sym.line, sym.crate_name);
         println!("    {}", sym.signature.trim());
-        if let Some(callers) = graph.callers_of.get(&idx) {
+        let callers = graph.callers_of(idx);
+        if !callers.is_empty() {
             print!("  called by:");
             for &c in callers.iter().take(20) {
                 print!(" {}({}:{})", graph.symbols[c].name, graph.symbols[c].file, graph.symbols[c].line);
             }
             println!();
         }
-        if let Some(callees) = graph.callees_of.get(&idx) {
+        let callees = graph.callees_of(idx);
+        if !callees.is_empty() {
             print!("  calls:");
             for &c in callees.iter().take(20) {
                 print!(" {}", graph.symbols[c].name);

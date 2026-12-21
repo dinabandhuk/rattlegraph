@@ -39,6 +39,11 @@ impl Interner {
         &self.strings[id as usize]
     }
 
+    /// Reverse lookup: the id a string was interned as, if it was interned at all.
+    pub fn lookup(&self, s: &str) -> Option<u32> {
+        self.map.get(s).copied()
+    }
+
     pub fn strings(&self) -> &[String] {
         &self.strings
     }
