@@ -230,13 +230,102 @@ pub struct RawCall {
     pub qualifier: Option<u32>,
 }
 
+/// The end of the quoted literal that starts at `at`, if one does: a string, or a character such
+/// as `'"'` (a lone `'` is a lifetime or part of an AnTT name).
+fn literal_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let n = bytes.len();
+    if bytes[at] == b'\'' {
+        if at + 2 < n && bytes[at + 1] != b'\\' && bytes[at + 2] == b'\'' {
+            return Some(at + 3);
+        }
+        if at + 3 < n && bytes[at + 1] == b'\\' && bytes[at + 3] == b'\'' {
+            return Some(at + 4);
+        }
+        return None;
+    }
+    if bytes[at] != b'"' {
+        return None;
+    }
+    // A raw string (`r"..."`, `r#"..."#`) has no escapes and ends at a quote with as many `#`.
+    let mut hashes = 0;
+    while hashes < at && bytes[at - 1 - hashes] == b'#' {
+        hashes += 1;
+    }
+    let raw = at > hashes && bytes[at - 1 - hashes] == b'r';
+    let mut i = at + 1;
+    while i < n {
+        if !raw && bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let mut closing = 0;
+            while raw && closing < hashes && i + 1 + closing < n && bytes[i + 1 + closing] == b'#' {
+                closing += 1;
+            }
+            if !raw || closing == hashes {
+                return Some(i + 1 + closing);
+            }
+        }
+        i += 1;
+    }
+    Some(n)
+}
+
+/// `text` without its comments, line for line: a name mentioned in a comment is not a call to it.
+pub fn without_comments(text: &str, antt: bool) -> String {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let (open, close): (&[u8], &[u8]) = if antt { (b"{-", b"-}") } else { (b"/*", b"*/") };
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut depth = 0;
+    let mut i = 0;
+    while i < n {
+        if bytes[i..].starts_with(open) {
+            depth += 1;
+            i += 2;
+        } else if depth > 0 {
+            if bytes[i..].starts_with(close) {
+                depth -= 1;
+                i += 2;
+                out.push(b' ');
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+        } else if (!antt && bytes[i..].starts_with(b"//"))
+            || (antt
+                && bytes[i..].starts_with(b"--")
+                && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'(' | b')' | b'{' | b'}' | b'.' | b';' | b',' | b'@')))
+        {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if let Some(end) = literal_end(bytes, i) {
+            let end = end.min(n);
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    match String::from_utf8(out) {
+        Ok(stripped) => stripped,
+        Err(_) => text.to_string(),
+    }
+}
+
 /// For each anchor in `anchors` (already in line order), scans the text between its line and the
 /// next anchor's line (or end of file) for calls, skipping references to the anchor's own name
 /// (no self-recursion edges). Interns each call's name/qualifier into the shared `interner`
 /// (locked briefly per call -- cheap relative to the scanning itself, and most calls reference an
 /// already-interned common name rather than growing the table).
 pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor], antt: bool, interner: &Mutex<Interner>) -> Vec<RawCall> {
-    let lines: Vec<&str> = text.lines().collect();
+    let code = without_comments(text, antt);
+    let lines: Vec<&str> = code.lines().collect();
     let mut out = Vec::new();
     for (pos, anchor) in anchors.iter().enumerate() {
         let start = (anchor.line - 1) as usize;
