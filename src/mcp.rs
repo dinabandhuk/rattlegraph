@@ -170,11 +170,11 @@ fn call_tool(graph: &Graph, name: &str, arguments: &Json) -> Json {
     }
 }
 
-fn respond(id: &Json, result: Json) {
+fn send(id: &Json, field: &str, value: Json) {
     let message = Json::Object(vec![
         ("jsonrpc".to_string(), Json::str("2.0")),
         ("id".to_string(), id.clone()),
-        ("result".to_string(), result),
+        (field.to_string(), value),
     ]);
     let line = message.to_string();
     let stdout = io::stdout();
@@ -182,6 +182,18 @@ fn respond(id: &Json, result: Json) {
     let _ = handle.write_all(line.as_bytes());
     let _ = handle.write_all(b"\n");
     let _ = handle.flush();
+}
+
+fn respond(id: &Json, result: Json) {
+    send(id, "result", result);
+}
+
+fn respond_error(id: &Json, code: i32, message: &str) {
+    let error = Json::Object(vec![
+        ("code".to_string(), Json::Number(f64::from(code))),
+        ("message".to_string(), Json::str(message)),
+    ]);
+    send(id, "error", error);
 }
 
 pub fn serve(root: &Path) {
@@ -201,7 +213,10 @@ pub fn serve(root: &Path) {
         }
         let request = match crate::json::parse(&line) {
             Some(v) => v,
-            None => continue,
+            None => {
+                respond_error(&Json::Null, -32700, "parse error");
+                continue;
+            }
         };
         let method = match request.get("method").and_then(|v| v.as_str()) {
             Some(m) => m.to_string(),
@@ -255,9 +270,16 @@ pub fn serve(root: &Path) {
                     respond(id, call_tool(fresh, name, arguments));
                 }
             }
+            "ping" => {
+                if let Some(id) = &id {
+                    respond(id, Json::Object(vec![]));
+                }
+            }
+            // A request (it has an id) must be answered; a notification must not be.
             _ => {
-                // Unhandled methods (including notifications like `notifications/initialized`)
-                // get no response, per the JSON-RPC/MCP convention for notifications.
+                if let Some(id) = &id {
+                    respond_error(id, -32601, "method not found");
+                }
             }
         }
     }
