@@ -85,19 +85,15 @@ fn cmd_explore(graph: &Graph, name: &str) {
 }
 
 fn cmd_search(graph: &Graph, query: &str) {
-    let q = query.to_lowercase();
-    let mut count = 0;
-    for sym in &graph.symbols {
-        if sym.name_lower.contains(&q) || sym.signature.to_lowercase().contains(&q) {
-            outln!("{} [{}]  {}:{}", sym.name, sym.kind, sym.file, sym.line);
-            count += 1;
-            if count >= 50 {
-                outln!("... (more than 50 matches, truncated)");
-                break;
-            }
-        }
+    let (found, truncated) = graph.search(query, 50);
+    for &idx in &found {
+        let sym = &graph.symbols[idx];
+        outln!("{} [{}]  {}:{}", sym.name, sym.kind, sym.file, sym.line);
     }
-    if count == 0 {
+    if truncated {
+        outln!("... (more than 50 matches, truncated)");
+    }
+    if found.is_empty() {
         outln!("no matches for `{}`", query);
     }
 }

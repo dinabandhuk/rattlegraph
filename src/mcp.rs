@@ -127,20 +127,16 @@ fn explore_text(graph: &Graph, name: &str) -> String {
 }
 
 fn search_text(graph: &Graph, query: &str) -> String {
-    let q = query.to_lowercase();
+    let (found, truncated) = graph.search(query, 50);
     let mut out = String::new();
-    let mut count = 0;
-    for sym in &graph.symbols {
-        if sym.name_lower.contains(&q) || sym.signature.to_lowercase().contains(&q) {
-            out.push_str(&format!("{} [{}]  {}:{}\n", sym.name, sym.kind, sym.file, sym.line));
-            count += 1;
-            if count >= 50 {
-                out.push_str("... (more than 50 matches, truncated)\n");
-                break;
-            }
-        }
+    for &idx in &found {
+        let sym = &graph.symbols[idx];
+        out.push_str(&format!("{} [{}]  {}:{}\n", sym.name, sym.kind, sym.file, sym.line));
     }
-    if count == 0 {
+    if truncated {
+        out.push_str("... (more than 50 matches, truncated)\n");
+    }
+    if found.is_empty() {
         out.push_str(&format!("no matches for `{}`", query));
     }
     out

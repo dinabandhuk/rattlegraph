@@ -79,6 +79,43 @@ impl Graph {
         out
     }
 
+    /// Up to `limit` symbols matching `query`, best first: exact name, name prefix, name
+    /// substring, then signature text. The flag says whether matches were left out.
+    pub fn search(&self, query: &str, limit: usize) -> (Vec<usize>, bool) {
+        let q = query.to_lowercase();
+        let mut ranked: [Vec<usize>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut truncated = false;
+        for (idx, sym) in self.symbols.iter().enumerate() {
+            let rank = if sym.name_lower == q {
+                0
+            } else if sym.name_lower.starts_with(&q) {
+                1
+            } else if sym.name_lower.contains(&q) {
+                2
+            } else if ranked[3].len() <= limit && sym.signature.to_lowercase().contains(&q) {
+                3
+            } else {
+                continue;
+            };
+            if ranked[rank].len() < limit {
+                ranked[rank].push(idx);
+            } else {
+                truncated = true;
+            }
+        }
+        let mut out: Vec<usize> = Vec::new();
+        for bucket in ranked {
+            for idx in bucket {
+                if out.len() < limit {
+                    out.push(idx);
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+        (out, truncated)
+    }
+
     /// Symbols that call `idx`, scope-resolved. Looks only at call sites that raw-reference
     /// `idx`'s own name (one seek into `revindex`) -- bounded by how common that one name is,
     /// not by the repo's total call count -- then applies the same scope check each candidate
