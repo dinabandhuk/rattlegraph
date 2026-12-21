@@ -33,8 +33,8 @@ struct Writer {
 }
 
 impl Writer {
-    fn new() -> Writer {
-        Writer { buf: Vec::new() }
+    fn with_capacity(cap: usize) -> Writer {
+        Writer { buf: Vec::with_capacity(cap) }
     }
     fn u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
@@ -157,8 +157,37 @@ fn load_bytes(bytes: &[u8]) -> Option<(Cache, Interner)> {
     Some((cache, interner))
 }
 
+// Exact serialized size, so `save` can allocate its buffer once instead of growing it by
+// doubling as it writes -- at hundreds of MB (and more, as a repo grows into the millions of
+// lines this format needs to scale to), the tail reallocations each copy everything written so
+// far, which is pure waste when the final size is this cheap to compute up front.
+fn str_size(s: &str) -> usize {
+    4 + s.len()
+}
+
+fn measure(cache: &Cache, interner: &Interner) -> usize {
+    let mut size = MAGIC.len() + 4;
+    for s in interner.strings() {
+        size += str_size(s);
+    }
+    size += 4;
+    for (path, file) in cache.iter() {
+        size += str_size(path);
+        size += 8 + 4 + 8; // stamp: secs, nanos, size
+        size += 4;
+        for anchor in &file.anchors {
+            size += str_size(&anchor.name) + str_size(&anchor.kind) + 4 + str_size(&anchor.signature);
+        }
+        size += 4;
+        for call in &file.calls {
+            size += 4 + 4 + if call.qualifier.is_some() { 5 } else { 1 };
+        }
+    }
+    size
+}
+
 pub fn save(root: &Path, cache: &Cache, interner: &Interner) {
-    let mut writer = Writer::new();
+    let mut writer = Writer::with_capacity(measure(cache, interner));
     writer.buf.extend_from_slice(MAGIC);
     let strings = interner.strings();
     writer.u32(strings.len() as u32);
