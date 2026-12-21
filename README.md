@@ -117,16 +117,24 @@ needed). See `scripts/install.sh` for a one-line build-and-register.
 
 Built and verified end-to-end against the real `iso20022` repo (CLI +
 MCP smoke tests) and against the much larger `rattle/rattle` compiler
-repo itself as a genuine stress test — not a toy benchmark: 127,542 real
-symbols, 11.8 million raw call sites, under active memory monitoring.
-Peak RSS stays under ~500MB cold or warm. A cold (re)index takes ~6
-seconds; a genuinely warm one (nothing changed since last run) now takes
-~1 second — `revindex.bin` is loaded (its small header only), not
-rebuilt, and the 135MB `cache.bin` isn't rewritten either. Hand-rolled
+repo itself as a genuine stress test — not a toy benchmark: 246,550
+symbols and 7.9 million distinct (definition, referenced name) pairs,
+under active memory monitoring. Peak RSS is ~560MB cold and ~450MB warm.
+A cold (re)index takes ~10 seconds; a warm one (nothing changed since last
+run) ~2 seconds — `revindex.bin` is loaded (its small header only), not
+rebuilt, and `cache.bin` isn't rewritten either. Hand-rolled
 JSON parser/serializer and MCP implementation (no SDK — Rattle has no
 crate registry to pull one from).
 
+What counts as a definition: in `.rt`/`.rs`, any `fn`, past modifiers such
+as `pub(crate)`, `const` and `unsafe`; in `.antt`, `pub NAME` with optional
+`abbrev`/`unfoldable`/`axiom`, plus rulesets, records and data types, with
+AnTT's own name characters (`append-nil` is one name). Record fields are not
+indexed.
+
 Known imprecisions, by design, not yet fixed:
+- A local variable that shares its name with a definition reads as a call
+  to it.
 - Call-edge resolution is still a best-effort heuristic, not real
   scope/import resolution — it can still be wrong across files that
   genuinely shadow a qualifier.

@@ -90,7 +90,7 @@ thing) - just rebuild and run directly:
 - `src/cache.rs` - the persistent binary cache
   (`.rattlegraph/cache.bin` in the *indexed* repo, not this one), keyed by
   `(path, mtime, size)`, now also carrying the interner's string table
-  (written/read once, not per file - see `MAGIC = "RGC3"`). Must self-heal:
+  (written/read once, not per file - see `MAGIC = "RGC4"`). Must self-heal:
   any read/parse failure returns an empty cache rather than erroring, since
   a corrupt or stale cache file should degrade to "slow and correct,"
   never crash. **A `File` handle you intend to read back from in the same

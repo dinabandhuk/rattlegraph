@@ -17,13 +17,82 @@ fn is_ident_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
-fn fn_name_after(trimmed: &str, prefix: &str) -> Option<String> {
-    let rest = trimmed.strip_prefix(prefix)?;
-    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
-    if end == 0 {
+/// AnTT's own rule (antt/docs/surface-syntax.md): a name is any run of non-space characters
+/// other than these, so `append-nil`, `is_valid-returns` and `ℕ?` are each one name.
+fn is_antt_name_char(c: char) -> bool {
+    !c.is_whitespace() && !matches!(c, '(' | ')' | '{' | '}' | '⦃' | '⦄' | '.' | ';' | ',' | '@' | '"' | '«' | '»')
+}
+
+fn antt_name_at(text: &str) -> Option<&str> {
+    let end = text.find(|c: char| !is_antt_name_char(c)).unwrap_or(text.len());
+    match text.get(..end) {
+        Some(name) if !name.is_empty() => Some(name),
+        _ => None,
+    }
+}
+
+/// The name a Rust-like line defines, past any modifiers: `pub(crate) const unsafe fn NAME`.
+fn rt_fn_name(trimmed: &str) -> Option<String> {
+    let mut rest = trimmed;
+    if let Some(after) = rest.strip_prefix("pub(") {
+        let close = after.find(')')?;
+        rest = after.get(close + 1..)?.trim_start();
+    }
+    loop {
+        let mut stripped = false;
+        for modifier in ["pub ", "const ", "unsafe ", "async ", "ghost ", "extern \"C\" ", "extern \"Rust\" "] {
+            if let Some(after) = rest.strip_prefix(modifier) {
+                rest = after.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    let name = rest.strip_prefix("fn ")?.trim_start();
+    let bytes = name.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() && is_ident_char(bytes[end]) {
+        end += 1;
+    }
+    match name.get(..end) {
+        Some(n) if end > 0 => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// The name and kind a `.antt` line defines: `[abbrev|unfoldable|axiom] pub NAME`. `pub from`,
+/// `pub mod`, `pub use`, `pub open` and `pub import` bring names in rather than define one.
+fn antt_definition(trimmed: &str) -> Option<(&str, &'static str)> {
+    let mut rest = trimmed;
+    let mut abbrev = false;
+    loop {
+        if let Some(after) = rest.strip_prefix("abbrev ") {
+            abbrev = true;
+            rest = after.trim_start();
+        } else if let Some(after) = rest.strip_prefix("unfoldable ") {
+            rest = after.trim_start();
+        } else if let Some(after) = rest.strip_prefix("axiom ") {
+            rest = after.trim_start();
+        } else {
+            break;
+        }
+    }
+    let rest = rest.strip_prefix("pub ")?.trim_start();
+    let word = antt_name_at(rest)?;
+    if matches!(word, "from" | "mod" | "use" | "open" | "import") {
         return None;
     }
-    Some(rest[..end].to_string())
+    let kind = match word {
+        "ruleset" => "ruleset",
+        "record" => "record",
+        "data" => "data",
+        _ => return Some((word, if abbrev { "spec" } else { "lemma" })),
+    };
+    let name = antt_name_at(rest.get(word.len()..)?.trim_start())?;
+    Some((name, kind))
 }
 
 fn signature_at(lines: &[&str], line_idx: usize) -> String {
@@ -48,7 +117,7 @@ pub fn find_rt_anchors(text: &str) -> Vec<RawAnchor> {
         if trimmed.is_empty() || trimmed.starts_with("//") {
             continue;
         }
-        if let Some(name) = fn_name_after(trimmed, "pub fn ").or_else(|| fn_name_after(trimmed, "fn ")) {
+        if let Some(name) = rt_fn_name(trimmed) {
             let kind = if pending_attrs.is_empty() {
                 "fn".to_string()
             } else {
@@ -68,19 +137,30 @@ pub fn find_rt_anchors(text: &str) -> Vec<RawAnchor> {
     anchors
 }
 
-/// Finds `abbrev pub NAME`, `pub fn NAME(` and `pub ruleset NAME` anchors in a `.antt` file.
+/// Finds the public definitions of a `.antt` file (see `antt_definition`).
 pub fn find_antt_anchors(text: &str) -> Vec<RawAnchor> {
     let lines: Vec<&str> = text.lines().collect();
     let mut anchors = Vec::new();
+    // Indent of the enclosing `record` line: `pub NAME : T` indented under it is a field.
+    let mut record_indent: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
-        let found = fn_name_after(trimmed, "abbrev pub ")
-            .map(|n| (n, "spec"))
-            .or_else(|| fn_name_after(trimmed, "pub fn ").map(|n| (n, "fn")))
-            .or_else(|| fn_name_after(trimmed, "pub ruleset ").map(|n| (n, "ruleset")));
-        if let Some((name, kind)) = found {
+        let indent = line.len() - trimmed.len();
+        if trimmed.is_empty() || trimmed.starts_with("--") {
+            continue;
+        }
+        if let Some(outer) = record_indent {
+            if indent > outer {
+                continue;
+            }
+            record_indent = None;
+        }
+        if trimmed.strip_prefix("pub ").unwrap_or(trimmed).starts_with("record ") {
+            record_indent = Some(indent);
+        }
+        if let Some((name, kind)) = antt_definition(trimmed) {
             anchors.push(RawAnchor {
-                name,
+                name: name.to_string(),
                 kind: kind.to_string(),
                 line: (i + 1) as u32,
                 signature: signature_at(&lines, i),
@@ -136,7 +216,7 @@ pub struct RawCall {
 /// (no self-recursion edges). Interns each call's name/qualifier into the shared `interner`
 /// (locked briefly per call -- cheap relative to the scanning itself, and most calls reference an
 /// already-interned common name rather than growing the table).
-pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor], interner: &Mutex<Interner>) -> Vec<RawCall> {
+pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor], antt: bool, interner: &Mutex<Interner>) -> Vec<RawCall> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     for (pos, anchor) in anchors.iter().enumerate() {
@@ -149,7 +229,10 @@ pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor], interner: &Mutex
             continue;
         }
         let body = lines[start..end].join("\n");
-        for call in find_calls(&body) {
+        // One entry per distinct reference: queries dedup callers and callees anyway, so
+        // repeats within one definition only cost memory and disk.
+        let mut refs: Vec<(u32, Option<u32>)> = Vec::new();
+        for call in find_calls(&body, antt) {
             if call.name == anchor.name {
                 continue;
             }
@@ -159,10 +242,15 @@ pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor], interner: &Mutex
                 let qualifier_id = call.qualifier.as_deref().map(|q| guard.intern(q));
                 (name_id, qualifier_id)
             };
+            refs.push((name_id, qualifier_id));
+        }
+        refs.sort_unstable();
+        refs.dedup();
+        for (name, qualifier) in refs {
             out.push(RawCall {
                 caller_index: pos as u32,
-                name: name_id,
-                qualifier: qualifier_id,
+                name,
+                qualifier,
             });
         }
     }
@@ -177,14 +265,27 @@ pub struct CallRef {
 }
 
 /// Scans `body` for identifier occurrences, each with its qualifier if one precedes it.
-pub fn find_calls(body: &str) -> Vec<CallRef> {
+pub fn find_calls(body: &str, antt: bool) -> Vec<CallRef> {
     let bytes = body.as_bytes();
+    // In `.antt`, every byte of a name character counts, including each byte of a multi-byte one.
+    let mut antt_mask: Vec<bool> = Vec::new();
+    if antt {
+        antt_mask = vec![false; bytes.len()];
+        for (at, c) in body.char_indices() {
+            if is_antt_name_char(c) {
+                for k in at..at + c.len_utf8() {
+                    antt_mask[k] = true;
+                }
+            }
+        }
+    }
+    let part = |k: usize| if antt { antt_mask[k] } else { is_ident_char(bytes[k]) };
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if is_ident_char(bytes[i]) {
+        if part(i) {
             let start = i;
-            while i < bytes.len() && is_ident_char(bytes[i]) {
+            while i < bytes.len() && part(i) {
                 i += 1;
             }
             // Both ends are ident-char-run boundaries (ASCII), so this is always valid UTF-8,
@@ -204,7 +305,7 @@ pub fn find_calls(body: &str) -> Vec<CallRef> {
             loop {
                 if j >= 2 && bytes[j - 2] == b':' && bytes[j - 1] == b':' {
                     let mut k = j - 2;
-                    while k > 0 && is_ident_char(bytes[k - 1]) {
+                    while k > 0 && part(k - 1) {
                         k -= 1;
                     }
                     if k < j - 2 {
@@ -221,7 +322,7 @@ pub fn find_calls(body: &str) -> Vec<CallRef> {
                 }
                 if j >= 1 && bytes[j - 1] == b'.' {
                     let mut k = j - 1;
-                    while k > 0 && is_ident_char(bytes[k - 1]) {
+                    while k > 0 && part(k - 1) {
                         k -= 1;
                     }
                     if k < j - 1 {
@@ -247,6 +348,11 @@ pub fn find_calls(body: &str) -> Vec<CallRef> {
             } else {
                 None
             };
+
+            // Punctuation such as `:`, `=` or `→` is a name to AnTT, but never one to look up.
+            if !name.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                continue;
+            }
 
             out.push(CallRef {
                 name: name.to_string(),

@@ -194,12 +194,13 @@ fn parse_file(path: &Path, interner: &Mutex<Interner>) -> (Vec<RawAnchor>, Vec<R
         Ok(t) => t,
         Err(_) => return (Vec::new(), Vec::new()),
     };
-    let anchors = if path.extension().and_then(|e| e.to_str()) == Some("antt") {
+    let antt = path.extension().and_then(|e| e.to_str()) == Some("antt");
+    let anchors = if antt {
         find_antt_anchors(&text)
     } else {
         find_rt_anchors(&text)
     };
-    let calls = find_calls_per_anchor(&text, &anchors, interner);
+    let calls = find_calls_per_anchor(&text, &anchors, antt, interner);
     (anchors, calls)
 }
 
