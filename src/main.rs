@@ -5,6 +5,7 @@
 // proved safe by Rattle's trusted desugaring and borrow checker, with no manual proof burden.
 
 use std::env;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -18,17 +19,33 @@ mod revindex;
 
 use graph::Graph;
 
+// `println!` panics once the reader has gone (`rattlegraph search x | head`); stop quietly instead.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        if write!(std::io::stdout(), $($arg)*).is_err() {
+            std::process::exit(0);
+        }
+    };
+}
+
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        out!($($arg)*);
+        out!("\n");
+    }};
+}
+
 fn cmd_status(graph: &Graph) {
-    println!("symbols: {}", graph.symbols.len());
-    println!("distinct names: {}", graph.by_name.len());
-    println!("raw call sites: {}", graph.raw_call_count());
+    outln!("symbols: {}", graph.symbols.len());
+    outln!("distinct names: {}", graph.by_name.len());
+    outln!("raw call sites: {}", graph.raw_call_count());
 }
 
 fn cmd_explore(graph: &Graph, name: &str) {
     let idxs = match graph.by_name.get(name) {
         Some(v) => v.clone(),
         None => {
-            println!("no symbol named `{}`", name);
+            outln!("no symbol named `{}`", name);
             return;
         }
     };
@@ -38,32 +55,32 @@ fn cmd_explore(graph: &Graph, name: &str) {
     let total = idxs.len();
     const EXPLORE_CAP: usize = 20;
     if total > EXPLORE_CAP {
-        println!(
+        outln!(
             "{} symbols named `{}` -- showing the first {}; narrow the query to see others\n",
             total, name, EXPLORE_CAP
         );
     }
     for idx in idxs.into_iter().take(EXPLORE_CAP) {
         let sym = &graph.symbols[idx];
-        println!("{} [{}]  {}:{}  (crate {})", sym.name, sym.kind, sym.file, sym.line, sym.crate_name);
-        println!("    {}", sym.signature.trim());
+        outln!("{} [{}]  {}:{}  (crate {})", sym.name, sym.kind, sym.file, sym.line, sym.crate_name);
+        outln!("    {}", sym.signature.trim());
         let callers = graph.callers_of(idx);
         if !callers.is_empty() {
-            print!("  called by:");
+            out!("  called by:");
             for &c in callers.iter().take(20) {
-                print!(" {}({}:{})", graph.symbols[c].name, graph.symbols[c].file, graph.symbols[c].line);
+                out!(" {}({}:{})", graph.symbols[c].name, graph.symbols[c].file, graph.symbols[c].line);
             }
-            println!();
+            outln!("");
         }
         let callees = graph.callees_of(idx);
         if !callees.is_empty() {
-            print!("  calls:");
+            out!("  calls:");
             for &c in callees.iter().take(20) {
-                print!(" {}", graph.symbols[c].name);
+                out!(" {}", graph.symbols[c].name);
             }
-            println!();
+            outln!("");
         }
-        println!();
+        outln!("");
     }
 }
 
@@ -72,16 +89,16 @@ fn cmd_search(graph: &Graph, query: &str) {
     let mut count = 0;
     for sym in &graph.symbols {
         if sym.name_lower.contains(&q) || sym.signature.to_lowercase().contains(&q) {
-            println!("{} [{}]  {}:{}", sym.name, sym.kind, sym.file, sym.line);
+            outln!("{} [{}]  {}:{}", sym.name, sym.kind, sym.file, sym.line);
             count += 1;
             if count >= 50 {
-                println!("... (more than 50 matches, truncated)");
+                outln!("... (more than 50 matches, truncated)");
                 break;
             }
         }
     }
     if count == 0 {
-        println!("no matches for `{}`", query);
+        outln!("no matches for `{}`", query);
     }
 }
 
