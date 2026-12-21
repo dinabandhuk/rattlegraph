@@ -283,6 +283,26 @@ fn resolve_callees(
     }
 }
 
+/// Cheap check for whether anything on disk has changed since `graph` was built: a `discover()`
+/// walk (stat calls only, no parsing or deserialization) plus a stamp comparison against what's
+/// already resident in `graph.files`. Lets a long-running server (see mcp.rs's `serve`) skip the
+/// real cost of `build_graph_cached` -- reloading cache.bin from disk and reconstructing every
+/// `Symbol` -- on a tool call where nothing actually changed, instead of paying it every time.
+pub fn is_unchanged(root: &Path, graph: &Graph) -> bool {
+    let mut discovered = Vec::new();
+    discover(root, root, &mut discovered);
+    if discovered.len() != graph.files.len() {
+        return false;
+    }
+    discovered.iter().all(|file| {
+        graph
+            .files
+            .get(&file.relative)
+            .map(|cached| stamp_matches(&cached.stamp, &file.stamp))
+            .unwrap_or(false)
+    })
+}
+
 /// Builds the graph for `root`, reusing `.rattlegraph/cache.bin` for any file whose mtime and
 /// size haven't changed, re-parsing only what has (in parallel), and writing the cache back.
 /// Cheap enough to call before every query, so the index is always fresh with no file watcher.

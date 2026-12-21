@@ -54,9 +54,12 @@ rattlegraph mcp [--root PATH]
 
 Speaks newline-delimited JSON-RPC over stdio (`initialize`, `tools/list`,
 `tools/call`). Exposes three tools: `rattlegraph_explore`,
-`rattlegraph_search`, `rattlegraph_status`. The index is rebuilt (cheaply —
-see below) before every `tools/call`, so there's no file-watcher and no
-stale-index risk between calls.
+`rattlegraph_search`, `rattlegraph_status`. The index is checked (a cheap
+stat-only walk) before every `tools/call` and only rebuilt when something
+on disk actually changed; the rest of the time the graph already held in
+memory from the previous call is reused directly — no file-watcher, no
+stale-index risk between calls, and no full cache reload paid on every
+single query either.
 
 Register it with Claude Code:
 

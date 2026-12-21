@@ -2,8 +2,9 @@
 // symbol index as tools for a coding agent. No SDK: hand-rolled, since Rattle has no crate
 // registry to pull one from.
 //
-// The index is rebuilt (cheaply -- see graph::build_graph_cached) before every tool call, so
-// there's no need for a file watcher: edits made between calls are always picked up.
+// The index is checked (cheaply -- see graph::is_unchanged) before every tool call and rebuilt
+// only when something on disk actually changed, so there's no need for a file watcher: edits
+// made between calls are always picked up, without paying a full rebuild when nothing moved.
 
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -185,6 +186,11 @@ fn respond(id: &Json, result: Json) {
 
 pub fn serve(root: &Path) {
     let stdin = io::stdin();
+    // Kept across calls within this process and reused as-is whenever `graph::is_unchanged`
+    // says nothing on disk moved -- a stat-only walk, versus `build_graph_cached`'s real cost
+    // (reloading cache.bin, reconstructing every Symbol) which a long session would otherwise
+    // pay on every single tool call, not just the first.
+    let mut cached_graph: Option<graph::Graph> = None;
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(l) => l,
@@ -234,10 +240,19 @@ pub fn serve(root: &Path) {
                     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     let empty_args = Json::Object(vec![]);
                     let arguments = params.get("arguments").unwrap_or(&empty_args);
-                    // Cheap: unchanged files are served from .rattlegraph/cache.bin, so this
-                    // is not a full re-parse. Keeps the index fresh without a file watcher.
-                    let fresh = graph::build_graph_cached(root);
-                    respond(id, call_tool(&fresh, name, arguments));
+                    // Rebuild only when something on disk actually changed (checked cheaply by
+                    // `is_unchanged`); otherwise reuse the graph already held from a previous
+                    // call. Keeps the index fresh with no file watcher, without paying a full
+                    // cache.bin reload + Symbol reconstruction on every single tool call.
+                    let needs_rebuild = match &cached_graph {
+                        Some(g) => !graph::is_unchanged(root, g),
+                        None => true,
+                    };
+                    if needs_rebuild {
+                        cached_graph = Some(graph::build_graph_cached(root));
+                    }
+                    let fresh = cached_graph.as_ref().unwrap();
+                    respond(id, call_tool(fresh, name, arguments));
                 }
             }
             _ => {
