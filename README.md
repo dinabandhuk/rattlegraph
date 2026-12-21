@@ -82,6 +82,12 @@ needed). See `scripts/install.sh` for a one-line build-and-register.
 - **String interning**: call names/qualifiers are stored as small integer
   ids (one shared copy per distinct string), not a fresh heap string per
   occurrence — the dominant memory cost once a repo has millions of calls.
+- **Pre-sized cache writes**: `cache.bin`'s save path computes the exact
+  serialized byte count up front and allocates its write buffer once,
+  instead of growing it by doubling as it writes — at hundreds of MB (and
+  more as a repo grows), the tail reallocations of a doubling-growth
+  buffer each copy everything written so far, which is pure waste when
+  the final size is cheap to compute exactly.
 - **Call edges resolved lazily, per query, not materialized for the whole
   repo.** Earlier designs here resolved and stored a scope-checked edge
   for *every* symbol in the repo on *every* query, which made memory scale

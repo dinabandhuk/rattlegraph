@@ -148,6 +148,15 @@ thing) - just rebuild and run directly:
    resolution per match and took 30+ seconds, while `explore` of a
    one-off name stayed instant. Bound the outer loop itself, not just the
    printout.
+8. For any "pre-size this buffer" claim, don't just trust the arithmetic
+   -- add a temporary `eprintln!` comparing the predicted size to the
+   buffer's actual final `len()`/`capacity()` after writing, on both a
+   small repo and the `rattle/rattle` stress repo, then remove it once
+   confirmed. Mutate the prediction (off by a byte or two) and confirm
+   that *does* show up as a capacity jump (a doubling reallocation),
+   so you know the check would have caught a real miscalculation and
+   isn't just passing by construction. `cache.rs`'s `measure()` was
+   checked this way before being trusted.
 
 ## Stress-testing against `rattle/rattle` safely
 
