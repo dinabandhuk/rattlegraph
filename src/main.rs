@@ -14,6 +14,7 @@ mod intern;
 mod json;
 mod mcp;
 mod parse;
+mod revindex;
 
 use graph::Graph;
 

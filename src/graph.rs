@@ -14,6 +14,7 @@ use crate::intern::Interner;
 use crate::parse::{
     crate_leaf, crate_of, find_antt_anchors, find_calls_per_anchor, find_rt_anchors, RawAnchor, RawCall,
 };
+use crate::revindex::RevIndex;
 
 #[derive(Clone)]
 pub struct Symbol {
@@ -24,42 +25,52 @@ pub struct Symbol {
     pub crate_name: String,
     pub line: u32,
     pub signature: String,
+    /// Position within `file`'s own anchor list -- matches `RawCall::caller_index` for calls
+    /// found inside this symbol, so `callees_of` can pick this symbol's own calls straight out
+    /// of `files[&self.file].calls` without a second, separately-stored copy of them.
+    local_index: u32,
 }
 
-/// Holds every raw call site, grouped two ways, but resolves none of them up front.
+/// Resolves call edges on demand instead of materializing them for every symbol in the repo.
 ///
 /// A repo of millions of lines can have tens of millions of call sites; resolving every one of
-/// them into a scope-checked edge *for every symbol in the repo*, on every query, regardless of
-/// which symbol the query actually asked about, is what previously made memory scale with the
-/// whole repo instead of with the question being asked. `callers_of`/`callees_of` below resolve
-/// on demand, touching only the one symbol's own raw calls (`calls_by_caller`) or the raw calls
-/// that merely *mention* its name anywhere (`calls_by_name`, still unresolved candidates) --
-/// never the full cross product. Peak memory is bounded by the raw call count once (same data,
-/// held twice, grouped two ways), not by resolved-edge count times repo size.
+/// them into a scope-checked edge *for every symbol*, on every query, regardless of which symbol
+/// the query actually asked about, is what previously made memory scale with the whole repo
+/// instead of with the question being asked. `files` (needed anyway, to round-trip
+/// `.rattlegraph/cache.bin`) answers "what does symbol X call" directly -- no second in-memory
+/// copy of the same calls grouped a different way. `revindex` answers "who mentions this name
+/// anywhere" from disk, built with only distinct-name-sized bookkeeping resident at build time,
+/// read back later via one bounded seek per query -- never the rest of the repo's calls.
 pub struct Graph {
     pub symbols: Vec<Symbol>,
     pub by_name: HashMap<String, Vec<usize>>,
     by_crate_name: HashMap<(String, String), Vec<usize>>,
-    calls_by_caller: HashMap<usize, Vec<(u32, Option<u32>)>>,
-    calls_by_name: HashMap<u32, Vec<(usize, Option<u32>)>>,
+    files: cache::Cache,
+    revindex: RevIndex,
     interner: Interner,
 }
 
 impl Graph {
-    /// Total raw call sites indexed -- cheap (just summed vec lengths), unlike a resolved edge
-    /// count, which would require resolving every call site in the repo just to report a number.
+    /// Total raw call sites indexed -- cheap (summed vec lengths already resident for `files`),
+    /// unlike a resolved edge count, which would require resolving every call site in the repo
+    /// just to report a number.
     pub fn raw_call_count(&self) -> usize {
-        self.calls_by_caller.values().map(|v| v.len()).sum()
+        self.files.values().map(|f| f.calls.len()).sum()
     }
 
     /// Symbols `idx` calls, scope-resolved. Only ever looks at `idx`'s own call sites (typically
-    /// a handful) -- never the rest of the repo.
+    /// a handful, picked out of its own file's calls by `local_index`) -- never the rest of the
+    /// repo.
     pub fn callees_of(&self, idx: usize) -> Vec<usize> {
+        let sym = &self.symbols[idx];
         let mut out = Vec::new();
-        if let Some(calls) = self.calls_by_caller.get(&idx) {
-            for &(name_id, qualifier_id) in calls {
-                let name = self.interner.resolve(name_id);
-                let qualifier = qualifier_id.map(|q| self.interner.resolve(q));
+        if let Some(cached) = self.files.get(&sym.file) {
+            for call in &cached.calls {
+                if call.caller_index != sym.local_index {
+                    continue;
+                }
+                let name = self.interner.resolve(call.name);
+                let qualifier = call.qualifier.map(|q| self.interner.resolve(q));
                 out.extend(resolve_callees(&self.by_name, &self.by_crate_name, &self.symbols, idx, name, qualifier));
             }
         }
@@ -69,9 +80,9 @@ impl Graph {
     }
 
     /// Symbols that call `idx`, scope-resolved. Looks only at call sites that raw-reference
-    /// `idx`'s own name (via `calls_by_name`) -- bounded by how common that one name is, not by
-    /// the repo's total call count -- then applies the same scope check each candidate would get
-    /// from `callees_of`, keeping only the ones that actually resolve to `idx`.
+    /// `idx`'s own name (one seek into `revindex`) -- bounded by how common that one name is,
+    /// not by the repo's total call count -- then applies the same scope check each candidate
+    /// would get from `callees_of`, keeping only the ones that actually resolve to `idx`.
     pub fn callers_of(&self, idx: usize) -> Vec<usize> {
         let name = &self.symbols[idx].name;
         let name_id = match self.interner.lookup(name) {
@@ -79,17 +90,15 @@ impl Graph {
             None => return Vec::new(),
         };
         let mut out = Vec::new();
-        if let Some(candidates) = self.calls_by_name.get(&name_id) {
-            for &(caller_idx, qualifier_id) in candidates {
-                if caller_idx == idx {
-                    continue;
-                }
-                let qualifier = qualifier_id.map(|q| self.interner.resolve(q));
-                let resolved =
-                    resolve_callees(&self.by_name, &self.by_crate_name, &self.symbols, caller_idx, name, qualifier);
-                if resolved.contains(&idx) {
-                    out.push(caller_idx);
-                }
+        for (caller_idx, qualifier_id) in self.revindex.lookup(name_id) {
+            if caller_idx == idx {
+                continue;
+            }
+            let qualifier = qualifier_id.map(|q| self.interner.resolve(q));
+            let resolved =
+                resolve_callees(&self.by_name, &self.by_crate_name, &self.symbols, caller_idx, name, qualifier);
+            if resolved.contains(&idx) {
+                out.push(caller_idx);
             }
         }
         out.sort_unstable();
@@ -292,15 +301,10 @@ pub fn build_graph_cached(root: &Path) -> Graph {
 
     let mut new_cache: cache::Cache = HashMap::with_capacity(discovered.len());
     let mut symbols: Vec<Symbol> = Vec::new();
-    // Grouped two ways directly, instead of a flat list later resolved for every symbol in the
-    // repo: `calls_by_caller` answers "what does symbol X call" (its own call sites only),
-    // `calls_by_name` answers "what raw-references this name anywhere" (the unresolved
-    // candidate set for "who calls X", still scope-checked lazily per query in `Graph::callers_of`).
-    // Same total entries as a flat list would hold -- building them this way, instead of as a
-    // flat Vec resolved into per-symbol edge maps for every symbol up front, is what lets a
-    // query touch only the one symbol it's actually about.
-    let mut calls_by_caller: HashMap<usize, Vec<(u32, Option<u32>)>> = HashMap::new();
-    let mut calls_by_name: HashMap<u32, Vec<(usize, Option<u32>)>> = HashMap::new();
+    // Each file's own global symbol-index base -- small (one entry per file), kept only so the
+    // revindex build below can turn a call's file-local `caller_index` into a global one without
+    // re-deriving file ordering from scratch.
+    let mut file_bases: HashMap<String, u32> = HashMap::with_capacity(discovered.len());
     let mut changed = false;
 
     for (idx, file) in discovered.iter().enumerate() {
@@ -312,8 +316,9 @@ pub fn build_graph_cached(root: &Path) -> Graph {
             (cached.anchors, cached.calls)
         };
         let crate_name = crate_of(&file.relative).to_string();
-        let base = symbols.len();
-        for anchor in &anchors {
+        let base = symbols.len() as u32;
+        file_bases.insert(file.relative.clone(), base);
+        for (local_index, anchor) in anchors.iter().enumerate() {
             symbols.push(Symbol {
                 name: anchor.name.clone(),
                 name_lower: anchor.name.to_lowercase(),
@@ -322,12 +327,8 @@ pub fn build_graph_cached(root: &Path) -> Graph {
                 crate_name: crate_name.clone(),
                 line: anchor.line,
                 signature: anchor.signature.clone(),
+                local_index: local_index as u32,
             });
-        }
-        for call in &calls {
-            let caller_idx = base + call.caller_index as usize;
-            calls_by_caller.entry(caller_idx).or_insert_with(Vec::new).push((call.name, call.qualifier));
-            calls_by_name.entry(call.name).or_insert_with(Vec::new).push((caller_idx, call.qualifier));
         }
         new_cache.insert(
             file.relative.clone(),
@@ -350,6 +351,20 @@ pub fn build_graph_cached(root: &Path) -> Graph {
         cache::save(root, &new_cache, &interner);
     }
 
+    // Only rebuilt when something actually changed -- a cold full (re)index touches every call
+    // once (like a `cargo build` touching every source file once), but a warm, unchanged repo
+    // reuses the file written last time entirely, at zero cost beyond reading its small header.
+    let revindex = if changed {
+        RevIndex::build(root, || {
+            new_cache.iter().flat_map(|(path, cached)| {
+                let base = file_bases[path];
+                cached.calls.iter().map(move |call| (call.name, base + call.caller_index, call.qualifier))
+            })
+        })
+    } else {
+        RevIndex::load(root)
+    };
+
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(symbols.len());
     let mut by_crate_name: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (idx, sym) in symbols.iter().enumerate() {
@@ -362,8 +377,8 @@ pub fn build_graph_cached(root: &Path) -> Graph {
         symbols,
         by_name,
         by_crate_name,
-        calls_by_caller,
-        calls_by_name,
+        files: new_cache,
+        revindex,
         interner,
     }
 }
