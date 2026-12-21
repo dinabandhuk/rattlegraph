@@ -31,8 +31,8 @@ fn antt_name_at(text: &str) -> Option<&str> {
     }
 }
 
-/// The name a Rust-like line defines, past any modifiers: `pub(crate) const unsafe fn NAME`.
-fn rt_fn_name(trimmed: &str) -> Option<String> {
+/// What a Rust-like line says past any modifiers: `fn NAME` for `pub(crate) const unsafe fn NAME`.
+fn past_modifiers(trimmed: &str) -> Option<&str> {
     let mut rest = trimmed;
     if let Some(after) = rest.strip_prefix("pub(") {
         let close = after.find(')')?;
@@ -51,7 +51,12 @@ fn rt_fn_name(trimmed: &str) -> Option<String> {
             break;
         }
     }
-    let name = rest.strip_prefix("fn ")?.trim_start();
+    Some(rest)
+}
+
+/// The name after `keyword` (`fn `, `struct `, ...) at the start of `rest`.
+fn name_after_keyword(rest: &str, keyword: &str) -> Option<String> {
+    let name = rest.strip_prefix(keyword)?.trim_start();
     let bytes = name.as_bytes();
     let mut end = 0;
     while end < bytes.len() && is_ident_char(bytes[end]) {
@@ -100,7 +105,7 @@ fn signature_at(lines: &[&str], line_idx: usize) -> String {
     lines[line_idx..end].join(" ")
 }
 
-/// Finds `(pub )?fn NAME(` anchors in a `.rt`/`.rs` file, tagged with any `#[attr]` written
+/// Finds `fn`, and top-level `struct`/`enum`/`trait`, anchors in a `.rt`/`.rs` file, tagged with any `#[attr]` written
 /// directly above.
 pub fn find_rt_anchors(text: &str) -> Vec<RawAnchor> {
     let lines: Vec<&str> = text.lines().collect();
@@ -117,11 +122,25 @@ pub fn find_rt_anchors(text: &str) -> Vec<RawAnchor> {
         if trimmed.is_empty() || trimmed.starts_with("//") {
             continue;
         }
-        if let Some(name) = rt_fn_name(trimmed) {
+        // Types only at top level: one declared inside a body would cut that function's calls short.
+        let top_level = trimmed.len() == line.len();
+        let found = past_modifiers(trimmed).and_then(|rest| {
+            if let Some(name) = name_after_keyword(rest, "fn ") {
+                return Some((name, "fn"));
+            }
+            if !top_level {
+                return None;
+            }
+            name_after_keyword(rest, "struct ")
+                .map(|n| (n, "struct"))
+                .or_else(|| name_after_keyword(rest, "enum ").map(|n| (n, "enum")))
+                .or_else(|| name_after_keyword(rest, "trait ").map(|n| (n, "trait")))
+        });
+        if let Some((name, keyword)) = found {
             let kind = if pending_attrs.is_empty() {
-                "fn".to_string()
+                keyword.to_string()
             } else {
-                format!("fn[{}]", pending_attrs.join(","))
+                format!("{}[{}]", keyword, pending_attrs.join(","))
             };
             anchors.push(RawAnchor {
                 name,

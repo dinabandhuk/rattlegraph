@@ -127,7 +127,8 @@ JSON parser/serializer and MCP implementation (no SDK — Rattle has no
 crate registry to pull one from).
 
 What counts as a definition: in `.rt`/`.rs`, any `fn`, past modifiers such
-as `pub(crate)`, `const` and `unsafe`; in `.antt`, `pub NAME` with optional
+as `pub(crate)`, `const` and `unsafe`, plus top-level `struct`, `enum` and
+`trait`; in `.antt`, `pub NAME` with optional
 `abbrev`/`unfoldable`/`axiom`, plus rulesets, records and data types, with
 AnTT's own name characters (`append-nil` is one name). Record fields are not
 indexed.
