@@ -42,6 +42,11 @@ fn past_modifiers(trimmed: &str) -> Option<&str> {
         let mut stripped = false;
         for modifier in ["pub ", "const ", "unsafe ", "async ", "ghost ", "extern \"C\" ", "extern \"Rust\" "] {
             if let Some(after) = rest.strip_prefix(modifier) {
+                // `const` is a modifier only before a function; otherwise it is the item itself.
+                let next = after.trim_start();
+                if modifier == "const " && !["fn ", "unsafe ", "extern "].iter().any(|k| next.starts_with(k)) {
+                    break;
+                }
                 rest = after.trim_start();
                 stripped = true;
                 break;
@@ -105,7 +110,7 @@ fn signature_at(lines: &[&str], line_idx: usize) -> String {
     lines[line_idx..end].join(" ")
 }
 
-/// Finds `fn`, and top-level `struct`/`enum`/`trait`, anchors in a `.rt`/`.rs` file, tagged with any `#[attr]` written
+/// Finds `fn`, and top-level type and constant, anchors in a `.rt`/`.rs` file, tagged with any `#[attr]` written
 /// directly above.
 pub fn find_rt_anchors(text: &str) -> Vec<RawAnchor> {
     let lines: Vec<&str> = text.lines().collect();
@@ -135,6 +140,11 @@ pub fn find_rt_anchors(text: &str) -> Vec<RawAnchor> {
                 .map(|n| (n, "struct"))
                 .or_else(|| name_after_keyword(rest, "enum ").map(|n| (n, "enum")))
                 .or_else(|| name_after_keyword(rest, "trait ").map(|n| (n, "trait")))
+                .or_else(|| name_after_keyword(rest, "type ").map(|n| (n, "type")))
+                .or_else(|| name_after_keyword(rest, "const ").map(|n| (n, "const")))
+                .or_else(|| name_after_keyword(rest, "static mut ").map(|n| (n, "static")))
+                .or_else(|| name_after_keyword(rest, "static ").map(|n| (n, "static")))
+                .filter(|(name, _)| name != "_")
         });
         if let Some((name, keyword)) = found {
             let kind = if pending_attrs.is_empty() {

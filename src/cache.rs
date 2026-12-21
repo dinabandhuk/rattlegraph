@@ -12,7 +12,7 @@ use crate::parse::{RawAnchor, RawCall};
 // once), not a String per occurrence -- at tens of millions of calls, that was the dominant
 // memory cost. An older-format file is simply treated as absent (full reparse once), never
 // misread.
-const MAGIC: &[u8; 4] = b"RGC6";
+const MAGIC: &[u8; 4] = b"RGC7";
 
 pub struct FileStamp {
     pub secs: u64,

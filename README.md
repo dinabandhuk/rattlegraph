@@ -117,9 +117,9 @@ needed). See `scripts/install.sh` for a one-line build-and-register.
 
 Built and verified end-to-end against the real `iso20022` repo (CLI +
 MCP smoke tests) and against the much larger `rattle/rattle` compiler
-repo itself as a genuine stress test — not a toy benchmark: 257,494
+repo itself as a genuine stress test — not a toy benchmark: 264,634
 symbols and 7.4 million distinct (definition, referenced name) pairs,
-under active memory monitoring. Peak RSS is ~555MB cold and ~450MB warm.
+under active memory monitoring. Peak RSS is ~565MB cold and ~450MB warm.
 A cold (re)index takes ~10 seconds; a warm one (nothing changed since last
 run) ~2 seconds — `revindex.bin` is loaded (its small header only), not
 rebuilt, and `cache.bin` isn't rewritten either. Hand-rolled
@@ -127,8 +127,8 @@ JSON parser/serializer and MCP implementation (no SDK — Rattle has no
 crate registry to pull one from).
 
 What counts as a definition: in `.rt`/`.rs`, any `fn`, past modifiers such
-as `pub(crate)`, `const` and `unsafe`, plus top-level `struct`, `enum` and
-`trait`; in `.antt`, `pub NAME` with optional
+as `pub(crate)`, `const` and `unsafe`, plus top-level `struct`, `enum`,
+`trait`, `type`, `const` and `static`; in `.antt`, `pub NAME` with optional
 `abbrev`/`unfoldable`/`axiom`, plus rulesets, records and data types, with
 AnTT's own name characters (`append-nil` is one name). Record fields are not
 indexed.
