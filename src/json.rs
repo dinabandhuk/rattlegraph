@@ -227,11 +227,20 @@ fn parse_string(chars: &[char], pos: &mut usize) -> Option<String> {
                     'n' => s.push('\n'),
                     't' => s.push('\t'),
                     'r' => s.push('\r'),
+                    'b' => s.push('\u{8}'),
+                    'f' => s.push('\u{c}'),
                     'u' => {
-                        let hex: String = chars.get(*pos..*pos + 4)?.iter().collect();
-                        *pos += 4;
-                        let code = u32::from_str_radix(&hex, 16).ok()?;
-                        s.push(char::from_u32(code).unwrap_or('?'));
+                        let mut code = parse_hex4(chars, pos)?;
+                        // Beyond U+FFFF (e.g. `𝓁`) a character is two escapes, a surrogate pair.
+                        if (0xD800..0xDC00).contains(&code) && chars.get(*pos..*pos + 2) == Some(&['\\', 'u']) {
+                            let mut after = *pos + 2;
+                            let low = parse_hex4(chars, &mut after)?;
+                            if (0xDC00..0xE000).contains(&low) {
+                                code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00);
+                                *pos = after;
+                            }
+                        }
+                        s.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                     }
                     other => s.push(other),
                 }
@@ -240,6 +249,12 @@ fn parse_string(chars: &[char], pos: &mut usize) -> Option<String> {
         }
     }
     Some(s)
+}
+
+fn parse_hex4(chars: &[char], pos: &mut usize) -> Option<u32> {
+    let hex: String = chars.get(*pos..*pos + 4)?.iter().collect();
+    *pos += 4;
+    u32::from_str_radix(&hex, 16).ok()
 }
 
 fn parse_number(chars: &[char], pos: &mut usize) -> Option<Json> {
