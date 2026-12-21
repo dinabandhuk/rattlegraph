@@ -8,7 +8,9 @@ use std::thread;
 use std::time::UNIX_EPOCH;
 
 use crate::cache::{self, CachedFile, FileStamp};
-use crate::parse::{crate_leaf, crate_of, find_antt_anchors, find_calls, find_rt_anchors, RawAnchor};
+use crate::parse::{
+    crate_leaf, crate_of, find_antt_anchors, find_calls_per_anchor, find_rt_anchors, RawAnchor, RawCall,
+};
 
 #[derive(Clone)]
 pub struct Symbol {
@@ -96,16 +98,21 @@ fn stamp_matches(a: &FileStamp, b: &FileStamp) -> bool {
     a.secs == b.secs && a.nanos == b.nanos && a.size == b.size
 }
 
-fn parse_file(path: &Path) -> Vec<RawAnchor> {
+/// Parses a file's anchors *and* their calls in one read -- both get cached together, so a
+/// cache hit later means this file is never read or scanned again, not just never re-parsed
+/// for anchors while still being re-scanned for calls.
+fn parse_file(path: &Path) -> (Vec<RawAnchor>, Vec<RawCall>) {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
-        Err(_) => return Vec::new(),
+        Err(_) => return (Vec::new(), Vec::new()),
     };
-    if path.extension().and_then(|e| e.to_str()) == Some("antt") {
+    let anchors = if path.extension().and_then(|e| e.to_str()) == Some("antt") {
         find_antt_anchors(&text)
     } else {
         find_rt_anchors(&text)
-    }
+    };
+    let calls = find_calls_per_anchor(&text, &anchors);
+    (anchors, calls)
 }
 
 fn worker_count(work: usize) -> usize {
@@ -114,7 +121,7 @@ fn worker_count(work: usize) -> usize {
 }
 
 /// Parses `files` (a slice of indices into `discovered`) across several threads.
-fn parse_in_parallel(discovered: &[Discovered], to_parse: &[usize]) -> Vec<(usize, Vec<RawAnchor>)> {
+fn parse_in_parallel(discovered: &[Discovered], to_parse: &[usize]) -> Vec<(usize, Vec<RawAnchor>, Vec<RawCall>)> {
     if to_parse.is_empty() {
         return Vec::new();
     }
@@ -127,7 +134,10 @@ fn parse_in_parallel(discovered: &[Discovered], to_parse: &[usize]) -> Vec<(usiz
             handles.push(scope.spawn(move || {
                 chunk
                     .iter()
-                    .map(|&idx| (idx, parse_file(&discovered[idx].absolute)))
+                    .map(|&idx| {
+                        let (anchors, calls) = parse_file(&discovered[idx].absolute);
+                        (idx, anchors, calls)
+                    })
                     .collect::<Vec<_>>()
             }));
         }
@@ -141,99 +151,89 @@ fn parse_in_parallel(discovered: &[Discovered], to_parse: &[usize]) -> Vec<(usiz
     })
 }
 
+// Above this many same-named candidates, "all candidates" stops being useful signal and starts
+// being pure cost: a bare, unqualified reference to a name this common (`new`, `fmt`, `check`, ...
+// in a large codebase) is genuinely ambiguous, so it's left unresolved rather than attributed to
+// every same-named symbol in the repo. Qualified and same-crate lookups below are unaffected --
+// they're O(1) via `by_crate_name`, not subject to this cap, and resolve the common case cheaply
+// regardless of how common the bare name is elsewhere.
+const AMBIGUOUS_FALLBACK_CAP: usize = 40;
+
 fn resolve_callees(
     by_name: &HashMap<String, Vec<usize>>,
+    by_crate_name: &HashMap<(String, String), Vec<usize>>,
     symbols: &[Symbol],
     caller_idx: usize,
     name: &str,
-    qualifier: &Option<String>,
+    qualifier: Option<&str>,
 ) -> Vec<usize> {
-    let candidates = match by_name.get(name) {
-        Some(v) => v,
-        None => return Vec::new(),
-    };
-    let candidates: Vec<usize> = candidates.iter().copied().filter(|&c| c != caller_idx).collect();
-    if candidates.is_empty() {
-        return candidates;
-    }
     if let Some(q) = qualifier {
-        let ql = q.to_lowercase();
-        let matched: Vec<usize> = candidates
-            .iter()
-            .copied()
-            .filter(|&c| crate_leaf(&symbols[c].crate_name).to_lowercase() == ql)
-            .collect();
-        if !matched.is_empty() {
-            return matched;
+        if let Some(v) = by_crate_name.get(&(q.to_lowercase(), name.to_string())) {
+            let filtered: Vec<usize> = v.iter().copied().filter(|&c| c != caller_idx).collect();
+            if !filtered.is_empty() {
+                return filtered;
+            }
         }
     }
-    let caller_crate = &symbols[caller_idx].crate_name;
-    let same_crate: Vec<usize> = candidates
-        .iter()
-        .copied()
-        .filter(|&c| &symbols[c].crate_name == caller_crate)
-        .collect();
-    if !same_crate.is_empty() {
-        return same_crate;
+    let caller_leaf = crate_leaf(&symbols[caller_idx].crate_name).to_lowercase();
+    if let Some(v) = by_crate_name.get(&(caller_leaf, name.to_string())) {
+        let filtered: Vec<usize> = v.iter().copied().filter(|&c| c != caller_idx).collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
     }
-    candidates
+    match by_name.get(name) {
+        Some(v) if v.len() <= AMBIGUOUS_FALLBACK_CAP => {
+            v.iter().copied().filter(|&c| c != caller_idx).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
-fn build_edges(symbols: &[Symbol], by_name: &HashMap<String, Vec<usize>>, root: &Path) -> (HashMap<usize, Vec<usize>>, HashMap<usize, Vec<usize>>) {
-    let mut by_file: HashMap<&str, Vec<usize>> = HashMap::new();
+/// One call site, already attributed to its (global) caller symbol index -- resolving it needs
+/// no file access at all, only the indices built below. Borrows its strings (from the cache
+/// entries that own them) rather than cloning: with calls potentially numbering in the tens of
+/// millions on a large repo, cloning every name/qualifier String here (even once) was the actual
+/// dominant cost of a cold run -- far more than the file I/O or scanning itself.
+struct GlobalCall<'a> {
+    caller_idx: usize,
+    name: &'a str,
+    qualifier: Option<&'a str>,
+}
+
+/// Resolves every call in `calls` against the current symbol index. Pure in-memory: by the time
+/// this runs, every file has already contributed its calls (fresh or from cache), so nothing
+/// here ever touches the filesystem -- a cache hit for a file means its calls are *never*
+/// re-read or re-scanned, not just never re-parsed for anchors.
+fn build_edges(
+    symbols: &[Symbol],
+    by_name: &HashMap<String, Vec<usize>>,
+    calls: &[GlobalCall],
+) -> (HashMap<usize, Vec<usize>>, HashMap<usize, Vec<usize>>) {
+    // Secondary index for O(1) qualifier/same-crate lookups in `resolve_callees`, instead of a
+    // linear filter over every same-named candidate per call site -- the latter is fine at this
+    // repo's scale but turns into a multi-hour hang on a large one once a name as common as
+    // `new` or `check` has thousands of candidates and thousands of call sites.
+    let mut by_crate_name: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (idx, sym) in symbols.iter().enumerate() {
-        by_file.entry(sym.file.as_str()).or_insert_with(Vec::new).push(idx);
+        let leaf = crate_leaf(&sym.crate_name).to_lowercase();
+        by_crate_name.entry((leaf, sym.name.clone())).or_insert_with(Vec::new).push(idx);
     }
+    let by_crate_name = &by_crate_name;
 
-    // One unit of work per file: read its text once, sort its symbols by line, compute edges.
-    let files: Vec<(&str, Vec<usize>)> = by_file
-        .into_iter()
-        .map(|(file, mut idxs)| {
-            idxs.sort_by_key(|&i| symbols[i].line);
-            (file, idxs)
-        })
-        .collect();
-
-    let workers = worker_count(files.len());
-    let chunk_size = (files.len() + workers - 1) / workers.max(1);
+    let workers = worker_count(calls.len());
+    let chunk_size = ((calls.len() + workers - 1) / workers.max(1)).max(1);
 
     let edge_lists: Vec<Vec<(usize, usize)>> = thread::scope(|scope| {
         let mut handles = Vec::new();
-        for chunk in files.chunks(chunk_size.max(1)) {
+        for chunk in calls.chunks(chunk_size) {
             handles.push(scope.spawn(move || {
                 let mut local_edges: Vec<(usize, usize)> = Vec::new();
-                for entry in chunk {
-                    let file: &str = entry.0;
-                    let idxs: &Vec<usize> = &entry.1;
-                    let text = match fs::read_to_string(root.join(file)) {
-                        Ok(t) => t,
-                        Err(_) => continue,
-                    };
-                    let lines: Vec<&str> = text.lines().collect();
-                    for (pos, &idx) in idxs.iter().enumerate() {
-                        let start = (symbols[idx].line - 1) as usize;
-                        let end = idxs
-                            .get(pos + 1)
-                            .map(|&next| (symbols[next].line - 1) as usize)
-                            .unwrap_or(lines.len());
-                        if start >= end || end > lines.len() {
-                            continue;
-                        }
-                        let body = lines[start..end].join("\n");
-                        let mut seen: Vec<usize> = Vec::new();
-                        for call in find_calls(&body) {
-                            if call.name == symbols[idx].name {
-                                continue;
-                            }
-                            for callee in resolve_callees(by_name, symbols, idx, &call.name, &call.qualifier) {
-                                if !seen.contains(&callee) {
-                                    seen.push(callee);
-                                }
-                            }
-                        }
-                        for callee in seen {
-                            local_edges.push((idx, callee));
-                        }
+                for call in chunk {
+                    for callee in
+                        resolve_callees(by_name, by_crate_name, symbols, call.caller_idx, call.name, call.qualifier)
+                    {
+                        local_edges.push((call.caller_idx, callee));
                     }
                 }
                 local_edges
@@ -250,6 +250,17 @@ fn build_edges(symbols: &[Symbol], by_name: &HashMap<String, Vec<usize>>, root: 
             callers_of.entry(callee).or_insert_with(Vec::new).push(caller);
         }
     }
+    // Each (caller, callee) pair may have been pushed once per matching call site (e.g. the same
+    // function called twice, or an ambiguous fallback contributing the same candidate from two
+    // different call sites) -- dedup once here rather than per-caller during the parallel pass.
+    for v in callees_of.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    for v in callers_of.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
     (callers_of, callees_of)
 }
 
@@ -260,7 +271,7 @@ pub fn build_graph_cached(root: &Path) -> Graph {
     let mut discovered = Vec::new();
     discover(root, root, &mut discovered);
 
-    let old_cache = cache::load(root);
+    let mut old_cache = cache::load(root);
     let mut to_parse: Vec<usize> = Vec::new();
     for (idx, file) in discovered.iter().enumerate() {
         let reuse = old_cache
@@ -273,20 +284,28 @@ pub fn build_graph_cached(root: &Path) -> Graph {
     }
 
     let freshly_parsed = parse_in_parallel(&discovered, &to_parse);
-    let mut fresh_by_idx: HashMap<usize, Vec<RawAnchor>> = freshly_parsed.into_iter().collect();
+    let mut fresh_by_idx: HashMap<usize, (Vec<RawAnchor>, Vec<RawCall>)> =
+        freshly_parsed.into_iter().map(|(idx, a, c)| (idx, (a, c))).collect();
 
     let mut new_cache: cache::Cache = HashMap::with_capacity(discovered.len());
     let mut symbols: Vec<Symbol> = Vec::new();
+    // (file_relative, base global symbol index) per file, resolved in pass 2 below -- by then
+    // `new_cache` owns every file's calls, so pass 2 only ever *borrows* their strings instead
+    // of cloning them. With calls potentially in the tens of millions on a large repo, cloning
+    // each one's name/qualifier String here was the actual dominant cost of a cold run.
+    let mut file_bases: Vec<(String, usize)> = Vec::with_capacity(discovered.len());
     let mut changed = false;
 
     for (idx, file) in discovered.iter().enumerate() {
-        let anchors = if let Some(anchors) = fresh_by_idx.remove(&idx) {
+        let (anchors, calls) = if let Some(pair) = fresh_by_idx.remove(&idx) {
             changed = true;
-            anchors
+            pair
         } else {
-            old_cache.get(&file.relative).unwrap().anchors.clone()
+            let cached = old_cache.remove(&file.relative).unwrap();
+            (cached.anchors, cached.calls)
         };
         let crate_name = crate_of(&file.relative).to_string();
+        let base = symbols.len();
         for anchor in &anchors {
             symbols.push(Symbol {
                 name: anchor.name.clone(),
@@ -298,6 +317,7 @@ pub fn build_graph_cached(root: &Path) -> Graph {
                 signature: anchor.signature.clone(),
             });
         }
+        file_bases.push((file.relative.clone(), base));
         new_cache.insert(
             file.relative.clone(),
             CachedFile {
@@ -307,6 +327,7 @@ pub fn build_graph_cached(root: &Path) -> Graph {
                     size: file.stamp.size,
                 },
                 anchors,
+                calls,
             },
         );
     }
@@ -314,6 +335,22 @@ pub fn build_graph_cached(root: &Path) -> Graph {
     if new_cache.len() != old_cache.len() {
         changed = true;
     }
+
+    // Pass 2: borrow every call's strings straight out of `new_cache` -- zero clones. Safe
+    // because `new_cache` outlives `global_calls` and `build_edges` below; nothing moves out of
+    // it again before both are done with it.
+    let mut global_calls: Vec<GlobalCall> = Vec::new();
+    for (file, base) in &file_bases {
+        let cached = new_cache.get(file).unwrap();
+        for call in &cached.calls {
+            global_calls.push(GlobalCall {
+                caller_idx: base + call.caller_index as usize,
+                name: &call.name,
+                qualifier: call.qualifier.as_deref(),
+            });
+        }
+    }
+
     if changed {
         cache::save(root, &new_cache);
     }
@@ -323,7 +360,7 @@ pub fn build_graph_cached(root: &Path) -> Graph {
         by_name.entry(sym.name.clone()).or_insert_with(Vec::new).push(idx);
     }
 
-    let (callers_of, callees_of) = build_edges(&symbols, &by_name, root);
+    let (callers_of, callees_of) = build_edges(&symbols, &by_name, &global_calls);
 
     Graph {
         symbols,

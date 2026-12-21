@@ -110,6 +110,48 @@ pub fn crate_leaf(crate_dir: &str) -> &str {
     }
 }
 
+/// A call found in one file, already attributed to its caller (by index into that file's own
+/// anchors list) at parse time -- computed once, cached, and never recomputed by re-reading the
+/// file unless the file itself changes. Resolving it to an actual callee symbol still happens
+/// fresh on every query (the index it resolves against can change even when this file doesn't),
+/// but that's a cheap hashmap lookup, not a re-read-and-rescan of the file.
+#[derive(Clone)]
+pub struct RawCall {
+    pub caller_index: u32,
+    pub name: String,
+    pub qualifier: Option<String>,
+}
+
+/// For each anchor in `anchors` (already in line order), scans the text between its line and the
+/// next anchor's line (or end of file) for calls, skipping references to the anchor's own name
+/// (no self-recursion edges).
+pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor]) -> Vec<RawCall> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    for (pos, anchor) in anchors.iter().enumerate() {
+        let start = (anchor.line - 1) as usize;
+        let end = anchors
+            .get(pos + 1)
+            .map(|next| (next.line - 1) as usize)
+            .unwrap_or(lines.len());
+        if start >= end || end > lines.len() {
+            continue;
+        }
+        let body = lines[start..end].join("\n");
+        for call in find_calls(&body) {
+            if call.name == anchor.name {
+                continue;
+            }
+            out.push(RawCall {
+                caller_index: pos as u32,
+                name: call.name,
+                qualifier: call.qualifier,
+            });
+        }
+    }
+    out
+}
+
 pub struct CallRef {
     pub name: String,
     /// `Some(qualifier)` for `qualifier::name` or `Rattle.qualifier.specs.name` /

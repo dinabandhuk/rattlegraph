@@ -5,9 +5,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use crate::parse::RawAnchor;
+use crate::parse::{RawAnchor, RawCall};
 
-const MAGIC: &[u8; 4] = b"RGC1";
+// Bumped from RGC1: now also caches each file's calls (not just its anchors), so a cache hit
+// skips re-reading and re-scanning the file entirely during edge-building, not just during
+// parsing. An old RGC1 file is simply treated as absent (full reparse once), never misread.
+const MAGIC: &[u8; 4] = b"RGC2";
 
 pub struct FileStamp {
     pub secs: u64,
@@ -18,6 +21,7 @@ pub struct FileStamp {
 pub struct CachedFile {
     pub stamp: FileStamp,
     pub anchors: Vec<RawAnchor>,
+    pub calls: Vec<RawCall>,
 }
 
 pub type Cache = HashMap<String, CachedFile>;
@@ -39,6 +43,15 @@ impl Writer {
     fn str(&mut self, s: &str) {
         self.u32(s.len() as u32);
         self.buf.extend_from_slice(s.as_bytes());
+    }
+    fn opt_str(&mut self, s: &Option<String>) {
+        match s {
+            Some(v) => {
+                self.buf.push(1);
+                self.str(v);
+            }
+            None => self.buf.push(0),
+        }
     }
 }
 
@@ -66,6 +79,15 @@ impl<'a> Reader<'a> {
         let bytes = self.buf.get(self.pos..self.pos + len)?;
         self.pos += len;
         String::from_utf8(bytes.to_vec()).ok()
+    }
+    fn opt_str(&mut self) -> Option<Option<String>> {
+        let tag = *self.buf.get(self.pos)?;
+        self.pos += 1;
+        match tag {
+            0 => Some(None),
+            1 => Some(Some(self.str()?)),
+            _ => None,
+        }
     }
 }
 
@@ -103,11 +125,20 @@ fn load_bytes(bytes: &[u8]) -> Option<Cache> {
             let signature = reader.str()?;
             anchors.push(RawAnchor { name, kind, line, signature });
         }
+        let call_count = reader.u32()?;
+        let mut calls = Vec::with_capacity(call_count as usize);
+        for _ in 0..call_count {
+            let caller_index = reader.u32()?;
+            let name = reader.str()?;
+            let qualifier = reader.opt_str()?;
+            calls.push(RawCall { caller_index, name, qualifier });
+        }
         cache.insert(
             path,
             CachedFile {
                 stamp: FileStamp { secs, nanos, size },
                 anchors,
+                calls,
             },
         );
     }
@@ -129,6 +160,12 @@ pub fn save(root: &Path, cache: &Cache) {
             writer.str(&anchor.kind);
             writer.u32(anchor.line);
             writer.str(&anchor.signature);
+        }
+        writer.u32(file.calls.len() as u32);
+        for call in &file.calls {
+            writer.u32(call.caller_index);
+            writer.str(&call.name);
+            writer.opt_str(&call.qualifier);
         }
     }
     let path = cache_path(root);
