@@ -129,6 +129,25 @@ thing) - just rebuild and run directly:
    difference once, because the real cost was `discover()` walking into
    `build/`'s generated artifacts, not the structure being optimized.
    Measure, don't just reason.
+6. "Warm" isn't a label, it's a claim -- verify `changed` actually came
+   out `false` (add a temporary print if the code doesn't already surface
+   it) before trusting a "warm" timing number. A past bug compared
+   `new_cache.len()` against `old_cache.len()` *after* a loop had already
+   drained `old_cache` down to its unmatched leftovers (near zero on an
+   unchanged run), so `changed` was `true` on literally every single
+   invocation -- revindex got fully rebuilt and the whole cache rewritten
+   to disk every time, and two consecutive "warm" runs still took nearly
+   as long as the real cold one, which is exactly what made it look
+   plausible instead of broken.
+7. For any query keyed by a bare name (`explore`, and anything like it
+   added later): test it against a name that's extremely common in a
+   large repo (`new`, `is_valid`, ...), not just a distinctive one. A cap
+   on how many results get *displayed* does nothing for cost if the loop
+   computing them isn't capped at the same point -- `explore new` against
+   `rattle/rattle` (877 exact matches) cost a full caller+callee
+   resolution per match and took 30+ seconds, while `explore` of a
+   one-off name stayed instant. Bound the outer loop itself, not just the
+   printout.
 
 ## Stress-testing against `rattle/rattle` safely
 

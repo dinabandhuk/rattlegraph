@@ -291,6 +291,11 @@ pub fn build_graph_cached(root: &Path) -> Graph {
     discover(root, root, &mut discovered);
 
     let (mut old_cache, old_interner) = cache::load(root);
+    // Captured before the loop below removes each reused file's entry from `old_cache` as it
+    // goes -- comparing against `old_cache.len()` afterward would compare "every file now" to
+    // "whatever's left unmatched" (near zero whenever nothing changed), forcing `changed = true`
+    // on every single run and paying for a full revindex rebuild + cache rewrite every time.
+    let old_file_count = old_cache.len();
     let mut to_parse: Vec<usize> = Vec::new();
     for (idx, file) in discovered.iter().enumerate() {
         let reuse = old_cache
@@ -355,7 +360,7 @@ pub fn build_graph_cached(root: &Path) -> Graph {
         );
     }
 
-    if new_cache.len() != old_cache.len() {
+    if new_cache.len() != old_file_count {
         changed = true;
     }
     if changed {

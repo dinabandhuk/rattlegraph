@@ -32,7 +32,18 @@ fn cmd_explore(graph: &Graph, name: &str) {
             return;
         }
     };
-    for idx in idxs {
+    // See mcp.rs's explore_text for why this is capped: an unbounded loop here turns one query
+    // for a common bare name into a full caller+callee resolution per match, which can be
+    // hundreds of them in a large repo.
+    let total = idxs.len();
+    const EXPLORE_CAP: usize = 20;
+    if total > EXPLORE_CAP {
+        println!(
+            "{} symbols named `{}` -- showing the first {}; narrow the query to see others\n",
+            total, name, EXPLORE_CAP
+        );
+    }
+    for idx in idxs.into_iter().take(EXPLORE_CAP) {
         let sym = &graph.symbols[idx];
         println!("{} [{}]  {}:{}  (crate {})", sym.name, sym.kind, sym.file, sym.line, sym.crate_name);
         println!("    {}", sym.signature.trim());

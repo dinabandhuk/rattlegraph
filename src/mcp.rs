@@ -87,7 +87,18 @@ fn explore_text(graph: &Graph, name: &str) -> String {
         None => return format!("no symbol named `{}`", name),
     };
     let mut out = String::new();
-    for idx in idxs {
+    // A common bare name (constructors named `new`, say) can match hundreds of symbols across a
+    // large repo; each one costs a full caller+callee resolution, so an unbounded loop here turns
+    // one query into minutes of work the caller never even sees past the first handful of results.
+    let total = idxs.len();
+    const EXPLORE_CAP: usize = 20;
+    if total > EXPLORE_CAP {
+        out.push_str(&format!(
+            "{} symbols named `{}` -- showing the first {}; narrow the query (e.g. by crate or file) to see others\n\n",
+            total, name, EXPLORE_CAP
+        ));
+    }
+    for idx in idxs.into_iter().take(EXPLORE_CAP) {
         let sym = &graph.symbols[idx];
         out.push_str(&format!(
             "{} [{}]  {}:{}  (crate {})\n    {}\n",

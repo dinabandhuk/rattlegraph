@@ -110,15 +110,25 @@ Built and verified end-to-end against the real `iso20022` repo (CLI +
 MCP smoke tests) and against the much larger `rattle/rattle` compiler
 repo itself as a genuine stress test — not a toy benchmark: 127,542 real
 symbols, 11.8 million raw call sites, under active memory monitoring.
-Peak RSS stays under ~500MB cold or warm, and a cold (re)index of the
-whole repo takes ~6 seconds. Hand-rolled JSON parser/serializer and MCP
-implementation (no SDK — Rattle has no crate registry to pull one from).
+Peak RSS stays under ~500MB cold or warm. A cold (re)index takes ~6
+seconds; a genuinely warm one (nothing changed since last run) now takes
+~1 second — `revindex.bin` is loaded (its small header only), not
+rebuilt, and the 135MB `cache.bin` isn't rewritten either. Hand-rolled
+JSON parser/serializer and MCP implementation (no SDK — Rattle has no
+crate registry to pull one from).
 
 Known imprecisions, by design, not yet fixed:
 - Call-edge resolution is still a best-effort heuristic, not real
   scope/import resolution — it can still be wrong across files that
   genuinely shadow a qualifier.
 - No multi-root / workspace support — one `--root` per process.
-- `.rattlegraph/revindex.bin` is rebuilt in full whenever *any* file
-  changes, not incrementally per changed file — a correctness-first
-  choice, not yet revisited for repos where edits are frequent and huge.
+- `.rattlegraph/revindex.bin` is rebuilt in full whenever a file's
+  content actually changes, not incrementally per changed file — a
+  correctness-first choice, not yet revisited for repos where edits are
+  frequent and huge. (Distinct from the "rebuilds on every run even when
+  nothing changed" bug fixed below — that was never intentional.)
+- `explore` caps the number of exact-name matches it fully resolves (20):
+  past that, narrow the query. Without this, a name as common as `new`
+  (877 exact matches in `rattle/rattle`) cost a full caller+callee
+  resolution per match — 30+ seconds for one query — because the display
+  truncation only capped what was *printed*, not what was computed.
