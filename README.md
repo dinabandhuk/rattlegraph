@@ -1,0 +1,101 @@
+# rattlegraph
+
+A local, dependency-free code-knowledge-graph MCP server for Rattle (`.rt`)
+and AnTT (`.antt`) codebases — symbol lookup, search, and (scope-aware,
+best-effort) call-graph exploration, with no cloud account, no daemon, and
+no language-server setup.
+
+Written entirely in Rattle's own ["Rust dialect"][dialect] (every file is
+`.rs`): ordinary Rust semantics, proved memory-safe automatically by
+Rattle's trusted desugaring and borrow checker, with zero contracts or
+proofs to write by hand. That's what makes a from-scratch tool like this
+fast to build and iterate on in Rattle itself.
+
+[dialect]: https://github.com/anthropics/rattle (see `tests/dialect/README.md`)
+
+## Why
+
+Generic code-graph tools (e.g. CodeGraph, SpannerCG) don't know Rattle or
+AnTT — they're built on tree-sitter grammars or language servers that don't
+exist for this language pair yet. This is a minimal, purpose-built
+equivalent: fast indexing, a persistent incremental cache, and an MCP
+server so an agent can look up a symbol or its callers/callees in
+milliseconds instead of grepping a whole tree.
+
+## Build
+
+Requires a sibling `../rattle` checkout with the compiler already built
+(`rattle/build/rattle` present). See `MODULE.bazel` / `.bazelversion` for
+the exact dependency.
+
+```sh
+bazel build //:rattlegraph
+# binary at ./bazel-bin/rattlegraph
+```
+
+## CLI usage
+
+```sh
+rattlegraph status  [--root PATH]          # symbol/edge counts for a repo
+rattlegraph explore NAME [--root PATH]     # a symbol's definition(s), signature, callers, callees
+rattlegraph search QUERY [--root PATH]     # substring search over names and signatures
+```
+
+`--root` defaults to the current directory. Discovery skips hidden
+directories, `bazel-*`, `target`, and `node_modules`.
+
+## MCP server
+
+```sh
+rattlegraph mcp [--root PATH]
+```
+
+Speaks newline-delimited JSON-RPC over stdio (`initialize`, `tools/list`,
+`tools/call`). Exposes three tools: `rattlegraph_explore`,
+`rattlegraph_search`, `rattlegraph_status`. The index is rebuilt (cheaply —
+see below) before every `tools/call`, so there's no file-watcher and no
+stale-index risk between calls.
+
+Register it with Claude Code:
+
+```sh
+claude mcp add -s user rattlegraph -- /path/to/rattlegraph/bazel-bin/rattlegraph mcp
+```
+
+User scope makes it available in any project on this machine; the server
+indexes whatever directory Claude Code launches it from (no fixed `--root`
+needed). See `scripts/install.sh` for a one-line build-and-register.
+
+## How it stays fast
+
+- **Persistent, incremental cache** (`.rattlegraph/cache.bin` in the
+  indexed repo, gitignored): a hand-rolled binary format keyed by each
+  file's `(path, mtime, size)`. Unchanged files are never re-parsed.
+- **No file-watcher needed**: every CLI command and every MCP tool call
+  re-validates file stamps and rebuilds incrementally before answering, so
+  the index is always fresh without a background daemon.
+- **Scope-aware call edges**: a qualifier-chain scanner recognizes
+  `mod::name` and `Rattle.mod.specs.name`/`types.name`-style references and
+  resolves them to the crate they actually name, preferring same-crate
+  candidates before falling back to "all candidates with this name" —
+  avoiding the false cross-crate fan-out a bare name-token match produces
+  (e.g. every crate's own `is_valid` no longer looks like it calls every
+  other crate's `is_valid`).
+- **Parallel parsing and edge-building** across
+  `std::thread::available_parallelism()` via `std::thread::scope`.
+- Byte-level scanning throughout (no regex), a compact binary cache (not
+  JSON), and no external crates at all — nothing to fetch, nothing to
+  version-pin, nothing to build but this.
+
+## Status
+
+Built and verified end-to-end against the real `iso20022` repo (CLI +
+MCP smoke tests) and stress-tested against the much larger `rattle/rattle`
+compiler repo itself. Hand-rolled JSON parser/serializer and MCP
+implementation (no SDK — Rattle has no crate registry to pull one from).
+
+Known imprecisions, by design, not yet fixed:
+- Call-edge resolution is still a best-effort heuristic, not real
+  scope/import resolution — it can still be wrong across files that
+  genuinely shadow a qualifier.
+- No multi-root / workspace support — one `--root` per process.
