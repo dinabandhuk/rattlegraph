@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::UNIX_EPOCH;
 
+use std::sync::Mutex;
+
 use crate::cache::{self, CachedFile, FileStamp};
+use crate::intern::Interner;
 use crate::parse::{
     crate_leaf, crate_of, find_antt_anchors, find_calls_per_anchor, find_rt_anchors, RawAnchor, RawCall,
 };
@@ -101,7 +104,7 @@ fn stamp_matches(a: &FileStamp, b: &FileStamp) -> bool {
 /// Parses a file's anchors *and* their calls in one read -- both get cached together, so a
 /// cache hit later means this file is never read or scanned again, not just never re-parsed
 /// for anchors while still being re-scanned for calls.
-fn parse_file(path: &Path) -> (Vec<RawAnchor>, Vec<RawCall>) {
+fn parse_file(path: &Path, interner: &Mutex<Interner>) -> (Vec<RawAnchor>, Vec<RawCall>) {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(_) => return (Vec::new(), Vec::new()),
@@ -111,7 +114,7 @@ fn parse_file(path: &Path) -> (Vec<RawAnchor>, Vec<RawCall>) {
     } else {
         find_rt_anchors(&text)
     };
-    let calls = find_calls_per_anchor(&text, &anchors);
+    let calls = find_calls_per_anchor(&text, &anchors, interner);
     (anchors, calls)
 }
 
@@ -120,8 +123,13 @@ fn worker_count(work: usize) -> usize {
     available.max(1).min(work.max(1))
 }
 
-/// Parses `files` (a slice of indices into `discovered`) across several threads.
-fn parse_in_parallel(discovered: &[Discovered], to_parse: &[usize]) -> Vec<(usize, Vec<RawAnchor>, Vec<RawCall>)> {
+/// Parses `files` (a slice of indices into `discovered`) across several threads, interning
+/// every call's name/qualifier into the shared `interner` as they're found.
+fn parse_in_parallel(
+    discovered: &[Discovered],
+    to_parse: &[usize],
+    interner: &Mutex<Interner>,
+) -> Vec<(usize, Vec<RawAnchor>, Vec<RawCall>)> {
     if to_parse.is_empty() {
         return Vec::new();
     }
@@ -135,7 +143,7 @@ fn parse_in_parallel(discovered: &[Discovered], to_parse: &[usize]) -> Vec<(usiz
                 chunk
                     .iter()
                     .map(|&idx| {
-                        let (anchors, calls) = parse_file(&discovered[idx].absolute);
+                        let (anchors, calls) = parse_file(&discovered[idx].absolute, interner);
                         (idx, anchors, calls)
                     })
                     .collect::<Vec<_>>()
@@ -191,14 +199,15 @@ fn resolve_callees(
 }
 
 /// One call site, already attributed to its (global) caller symbol index -- resolving it needs
-/// no file access at all, only the indices built below. Borrows its strings (from the cache
-/// entries that own them) rather than cloning: with calls potentially numbering in the tens of
-/// millions on a large repo, cloning every name/qualifier String here (even once) was the actual
-/// dominant cost of a cold run -- far more than the file I/O or scanning itself.
-struct GlobalCall<'a> {
+/// no file access at all, only the indices built below. `name`/`qualifier` are interned ids
+/// (Copy, 4-9 bytes), not owned or even borrowed Strings: with calls potentially numbering in
+/// the tens of millions on a large repo, giving each one its own String-sized representation at
+/// all -- clone or not -- was the dominant memory cost.
+#[derive(Clone, Copy)]
+struct GlobalCall {
     caller_idx: usize,
-    name: &'a str,
-    qualifier: Option<&'a str>,
+    name: u32,
+    qualifier: Option<u32>,
 }
 
 /// Resolves every call in `calls` against the current symbol index. Pure in-memory: by the time
@@ -209,6 +218,7 @@ fn build_edges(
     symbols: &[Symbol],
     by_name: &HashMap<String, Vec<usize>>,
     calls: &[GlobalCall],
+    interner: &Interner,
 ) -> (HashMap<usize, Vec<usize>>, HashMap<usize, Vec<usize>>) {
     // Secondary index for O(1) qualifier/same-crate lookups in `resolve_callees`, instead of a
     // linear filter over every same-named candidate per call site -- the latter is fine at this
@@ -230,9 +240,9 @@ fn build_edges(
             handles.push(scope.spawn(move || {
                 let mut local_edges: Vec<(usize, usize)> = Vec::new();
                 for call in chunk {
-                    for callee in
-                        resolve_callees(by_name, by_crate_name, symbols, call.caller_idx, call.name, call.qualifier)
-                    {
+                    let name = interner.resolve(call.name);
+                    let qualifier = call.qualifier.map(|q| interner.resolve(q));
+                    for callee in resolve_callees(by_name, by_crate_name, symbols, call.caller_idx, name, qualifier) {
                         local_edges.push((call.caller_idx, callee));
                     }
                 }
@@ -271,7 +281,7 @@ pub fn build_graph_cached(root: &Path) -> Graph {
     let mut discovered = Vec::new();
     discover(root, root, &mut discovered);
 
-    let mut old_cache = cache::load(root);
+    let (mut old_cache, old_interner) = cache::load(root);
     let mut to_parse: Vec<usize> = Vec::new();
     for (idx, file) in discovered.iter().enumerate() {
         let reuse = old_cache
@@ -283,17 +293,19 @@ pub fn build_graph_cached(root: &Path) -> Graph {
         }
     }
 
-    let freshly_parsed = parse_in_parallel(&discovered, &to_parse);
+    // Seeded from whatever's already in the loaded cache, so files reused as-is keep ids that
+    // still mean the same thing; freshly (re)parsed files just append any genuinely new strings.
+    let interner_lock = Mutex::new(old_interner);
+    let freshly_parsed = parse_in_parallel(&discovered, &to_parse, &interner_lock);
+    let interner = interner_lock.into_inner().unwrap();
     let mut fresh_by_idx: HashMap<usize, (Vec<RawAnchor>, Vec<RawCall>)> =
         freshly_parsed.into_iter().map(|(idx, a, c)| (idx, (a, c))).collect();
 
     let mut new_cache: cache::Cache = HashMap::with_capacity(discovered.len());
     let mut symbols: Vec<Symbol> = Vec::new();
-    // (file_relative, base global symbol index) per file, resolved in pass 2 below -- by then
-    // `new_cache` owns every file's calls, so pass 2 only ever *borrows* their strings instead
-    // of cloning them. With calls potentially in the tens of millions on a large repo, cloning
-    // each one's name/qualifier String here was the actual dominant cost of a cold run.
-    let mut file_bases: Vec<(String, usize)> = Vec::with_capacity(discovered.len());
+    // `RawCall` is now just two small ids (Copy), so building `global_calls` needs no clone and
+    // no deferred borrowing pass -- unlike when it held owned/borrowed Strings.
+    let mut global_calls: Vec<GlobalCall> = Vec::new();
     let mut changed = false;
 
     for (idx, file) in discovered.iter().enumerate() {
@@ -317,7 +329,13 @@ pub fn build_graph_cached(root: &Path) -> Graph {
                 signature: anchor.signature.clone(),
             });
         }
-        file_bases.push((file.relative.clone(), base));
+        for call in &calls {
+            global_calls.push(GlobalCall {
+                caller_idx: base + call.caller_index as usize,
+                name: call.name,
+                qualifier: call.qualifier,
+            });
+        }
         new_cache.insert(
             file.relative.clone(),
             CachedFile {
@@ -335,24 +353,8 @@ pub fn build_graph_cached(root: &Path) -> Graph {
     if new_cache.len() != old_cache.len() {
         changed = true;
     }
-
-    // Pass 2: borrow every call's strings straight out of `new_cache` -- zero clones. Safe
-    // because `new_cache` outlives `global_calls` and `build_edges` below; nothing moves out of
-    // it again before both are done with it.
-    let mut global_calls: Vec<GlobalCall> = Vec::new();
-    for (file, base) in &file_bases {
-        let cached = new_cache.get(file).unwrap();
-        for call in &cached.calls {
-            global_calls.push(GlobalCall {
-                caller_idx: base + call.caller_index as usize,
-                name: &call.name,
-                qualifier: call.qualifier.as_deref(),
-            });
-        }
-    }
-
     if changed {
-        cache::save(root, &new_cache);
+        cache::save(root, &new_cache, &interner);
     }
 
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(symbols.len());
@@ -360,7 +362,7 @@ pub fn build_graph_cached(root: &Path) -> Graph {
         by_name.entry(sym.name.clone()).or_insert_with(Vec::new).push(idx);
     }
 
-    let (callers_of, callees_of) = build_edges(&symbols, &by_name, &global_calls);
+    let (callers_of, callees_of) = build_edges(&symbols, &by_name, &global_calls, &interner);
 
     Graph {
         symbols,

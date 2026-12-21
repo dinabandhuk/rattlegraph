@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 mod cache;
 mod graph;
+mod intern;
 mod json;
 mod mcp;
 mod parse;

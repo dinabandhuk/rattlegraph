@@ -1,6 +1,10 @@
 // Anchor-finding for Rattle's two surface syntaxes (`.rt`/`.rs`: Rust-like; `.antt`: AnTT), and
 // a qualifier-aware call scanner used to disambiguate same-named symbols across crates.
 
+use std::sync::Mutex;
+
+use crate::intern::Interner;
+
 #[derive(Clone)]
 pub struct RawAnchor {
     pub name: String,
@@ -115,17 +119,24 @@ pub fn crate_leaf(crate_dir: &str) -> &str {
 /// file unless the file itself changes. Resolving it to an actual callee symbol still happens
 /// fresh on every query (the index it resolves against can change even when this file doesn't),
 /// but that's a cheap hashmap lookup, not a re-read-and-rescan of the file.
-#[derive(Clone)]
+///
+/// `name`/`qualifier` are ids into a shared `Interner`, not owned Strings: a large codebase's
+/// calls are enormously repetitive (`new`, `fmt`, `check`, ...), and storing a fresh heap
+/// allocation per occurrence -- potentially tens of millions of them -- rather than a 4-byte id
+/// referencing one shared copy, was the dominant memory cost at that scale.
+#[derive(Clone, Copy)]
 pub struct RawCall {
     pub caller_index: u32,
-    pub name: String,
-    pub qualifier: Option<String>,
+    pub name: u32,
+    pub qualifier: Option<u32>,
 }
 
 /// For each anchor in `anchors` (already in line order), scans the text between its line and the
 /// next anchor's line (or end of file) for calls, skipping references to the anchor's own name
-/// (no self-recursion edges).
-pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor]) -> Vec<RawCall> {
+/// (no self-recursion edges). Interns each call's name/qualifier into the shared `interner`
+/// (locked briefly per call -- cheap relative to the scanning itself, and most calls reference an
+/// already-interned common name rather than growing the table).
+pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor], interner: &Mutex<Interner>) -> Vec<RawCall> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     for (pos, anchor) in anchors.iter().enumerate() {
@@ -142,10 +153,16 @@ pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor]) -> Vec<RawCall> 
             if call.name == anchor.name {
                 continue;
             }
+            let (name_id, qualifier_id) = {
+                let mut guard = interner.lock().unwrap();
+                let name_id = guard.intern(&call.name);
+                let qualifier_id = call.qualifier.as_deref().map(|q| guard.intern(q));
+                (name_id, qualifier_id)
+            };
             out.push(RawCall {
                 caller_index: pos as u32,
-                name: call.name,
-                qualifier: call.qualifier,
+                name: name_id,
+                qualifier: qualifier_id,
             });
         }
     }
