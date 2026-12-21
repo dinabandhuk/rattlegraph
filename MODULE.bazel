@@ -1,0 +1,8 @@
+"""rattlegraph: a local, dependency-free code-knowledge-graph MCP server for Rattle (.rt) and AnTT (.antt) codebases."""
+
+bazel_dep(name = "rattle")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

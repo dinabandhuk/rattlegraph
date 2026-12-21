@@ -1,0 +1,1 @@
+build --disk_cache=/media/spectra/vssd/bazel-output/disk-cache

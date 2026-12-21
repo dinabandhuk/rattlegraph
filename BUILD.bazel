@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "rattlegraph",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
