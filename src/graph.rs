@@ -128,7 +128,18 @@ fn discover(root: &Path, dir: &Path, out: &mut Vec<Discovered>) {
             Some(n) => n.to_string(),
             None => continue,
         };
-        if name.starts_with("bazel-") || name.starts_with('.') || name == "target" || name == "node_modules" {
+        // "build" joins the other generated-output directory names already skipped here: for a
+        // Rattle repo specifically, it's the compiler's own build/bootstrap output (per this
+        // project's own README), not source -- and it can dwarf the real source tree. On
+        // rattle/rattle itself, build/ held 1.1GB of generated .antt dumps against 199MB of
+        // actual source: indexing it as if it were code, not a toolchain's build artifacts, was
+        // the real reason memory scaled far past what the repo's genuine size would ever need.
+        if name.starts_with("bazel-")
+            || name.starts_with('.')
+            || name == "target"
+            || name == "node_modules"
+            || name == "build"
+        {
             continue;
         }
         let file_type = match entry.file_type() {

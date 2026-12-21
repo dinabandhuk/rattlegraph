@@ -145,18 +145,23 @@ impl RevIndex {
             let _ = w.write_all(&header);
         }
 
+        // Assembled in one bounded buffer (8 bytes/record -- ~95MB even at ~12M calls) and
+        // written with a single syscall, instead of one `pwrite` per record: at repo scale, that
+        // was millions of individual syscalls, dwarfing the actual parsing/scanning work in
+        // system time. The records themselves are tiny; it's the syscall count that was costly,
+        // not the data volume.
+        let mut data = vec![0u8; (total_records * RECORD_SIZE) as usize];
         let mut cursor: HashMap<u32, u32> = HashMap::with_capacity(offsets.len());
         for (name_id, caller_idx, qualifier_id) in make_calls() {
             let (start, _) = offsets[&name_id];
             let slot = cursor.entry(name_id).or_insert(0);
             let record_idx = start + *slot as u64;
             *slot += 1;
-            let pos = data_start + record_idx * RECORD_SIZE;
-            let mut record = [0u8; RECORD_SIZE as usize];
-            record[0..4].copy_from_slice(&caller_idx.to_le_bytes());
-            record[4..8].copy_from_slice(&qualifier_id.unwrap_or(NONE_SENTINEL).to_le_bytes());
-            let _ = file.write_at(&record, pos);
+            let byte_pos = (record_idx * RECORD_SIZE) as usize;
+            data[byte_pos..byte_pos + 4].copy_from_slice(&caller_idx.to_le_bytes());
+            data[byte_pos + 4..byte_pos + 8].copy_from_slice(&qualifier_id.unwrap_or(NONE_SENTINEL).to_le_bytes());
         }
+        let _ = file.write_at(&data, data_start);
 
         RevIndex { offsets, data_start, file: Some(file) }
     }
