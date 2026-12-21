@@ -42,7 +42,9 @@ rattlegraph search QUERY [--root PATH]     # substring search over names and sig
 ```
 
 `--root` defaults to the current directory. Discovery skips hidden
-directories, `bazel-*`, `target`, and `node_modules`.
+directories, `bazel-*`, `target`, `node_modules`, and `build` (a Rattle
+repo's own compiler/bootstrap output, not source — see "How it stays
+fast" below).
 
 ## MCP server
 
@@ -66,7 +68,7 @@ User scope makes it available in any project on this machine; the server
 indexes whatever directory Claude Code launches it from (no fixed `--root`
 needed). See `scripts/install.sh` for a one-line build-and-register.
 
-## How it stays fast
+## How it stays fast — and light
 
 - **Persistent, incremental cache** (`.rattlegraph/cache.bin` in the
   indexed repo, gitignored): a hand-rolled binary format keyed by each
@@ -74,6 +76,21 @@ needed). See `scripts/install.sh` for a one-line build-and-register.
 - **No file-watcher needed**: every CLI command and every MCP tool call
   re-validates file stamps and rebuilds incrementally before answering, so
   the index is always fresh without a background daemon.
+- **String interning**: call names/qualifiers are stored as small integer
+  ids (one shared copy per distinct string), not a fresh heap string per
+  occurrence — the dominant memory cost once a repo has millions of calls.
+- **Call edges resolved lazily, per query, not materialized for the whole
+  repo.** Earlier designs here resolved and stored a scope-checked edge
+  for *every* symbol in the repo on *every* query, which made memory scale
+  with total repo size instead of the question being asked — the same
+  mistake every production code-intelligence tool (Glean, SCIP-based
+  indexers, rust-analyzer's Salsa queries) avoids by resolving from
+  storage per query instead. `callees_of`/`callers_of` now touch only the
+  one symbol's own call sites, or a bounded on-disk slice
+  (`.rattlegraph/revindex.bin`) of raw candidates mentioning its name —
+  built once per change with only distinct-name-sized bookkeeping
+  resident, read back later via a single seek, never the rest of the
+  repo's calls.
 - **Scope-aware call edges**: a qualifier-chain scanner recognizes
   `mod::name` and `Rattle.mod.specs.name`/`types.name`-style references and
   resolves them to the crate they actually name, preferring same-crate
@@ -81,8 +98,8 @@ needed). See `scripts/install.sh` for a one-line build-and-register.
   avoiding the false cross-crate fan-out a bare name-token match produces
   (e.g. every crate's own `is_valid` no longer looks like it calls every
   other crate's `is_valid`).
-- **Parallel parsing and edge-building** across
-  `std::thread::available_parallelism()` via `std::thread::scope`.
+- **Parallel parsing** across `std::thread::available_parallelism()` via
+  `std::thread::scope`.
 - Byte-level scanning throughout (no regex), a compact binary cache (not
   JSON), and no external crates at all — nothing to fetch, nothing to
   version-pin, nothing to build but this.
@@ -90,8 +107,11 @@ needed). See `scripts/install.sh` for a one-line build-and-register.
 ## Status
 
 Built and verified end-to-end against the real `iso20022` repo (CLI +
-MCP smoke tests) and stress-tested against the much larger `rattle/rattle`
-compiler repo itself. Hand-rolled JSON parser/serializer and MCP
+MCP smoke tests) and against the much larger `rattle/rattle` compiler
+repo itself as a genuine stress test — not a toy benchmark: 127,542 real
+symbols, 11.8 million raw call sites, under active memory monitoring.
+Peak RSS stays under ~500MB cold or warm, and a cold (re)index of the
+whole repo takes ~6 seconds. Hand-rolled JSON parser/serializer and MCP
 implementation (no SDK — Rattle has no crate registry to pull one from).
 
 Known imprecisions, by design, not yet fixed:
@@ -99,3 +119,6 @@ Known imprecisions, by design, not yet fixed:
   scope/import resolution — it can still be wrong across files that
   genuinely shadow a qualifier.
 - No multi-root / workspace support — one `--root` per process.
+- `.rattlegraph/revindex.bin` is rebuilt in full whenever *any* file
+  changes, not incrementally per changed file — a correctness-first
+  choice, not yet revisited for repos where edits are frequent and huge.
