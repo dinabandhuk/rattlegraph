@@ -4,7 +4,8 @@
 //! `sure|maybe<TAB>caller<TAB>callee`. A trait method call is `sure` when its witness is a known impl;
 //! in generic code, where no one impl is meant, each impl of the method is a `maybe`, unless there
 //! are more than `MAYBE_CAP`. Of two builds of one crate (`NAME.rtb`, `NAME.tests.rtb`), the newer
-//! answers for the functions in both. A file after `-n` is read for names and impls only.
+//! answers for the functions in both. A file after `-n` is read for names and impls only. `-t SECONDS`
+//! gives that time for every file, for a caller that knows they were all current then.
 
 use base::ItemId;
 use cli::header::{self, Kind};
@@ -95,7 +96,13 @@ fn main() -> ExitCode {
     let mut crates = Vec::new();
     let mut names_only = false;
     let mut wanted = Vec::new();
-    for path in std::env::args().skip(1) {
+    let mut known_time = None;
+    let mut arguments = std::env::args().skip(1);
+    while let Some(path) = arguments.next() {
+        if path == "-t" {
+            known_time = arguments.next().and_then(|time| time.parse().ok());
+            continue;
+        }
         if path == "-n" {
             names_only = true;
             continue;
@@ -103,7 +110,8 @@ fn main() -> ExitCode {
         match read(&path) {
             Ok(bodies) => {
                 if !names_only {
-                    wanted.push((built(&path), crates.len()));
+                    let (time, stem) = built(&path);
+                    wanted.push(((known_time.unwrap_or(time), stem), crates.len()));
                 }
                 crates.push(bodies);
             }

@@ -1,6 +1,7 @@
 // The compiler's own references, from `.rattlegraph/exact.tsv` (see `scripts/exact.sh`). They hold
-// for a function while its file is no newer than the compiled file they were read from; scope
-// matching answers for everything else.
+// for a function while its file is as it was compiled; scope matching answers for everything else.
+// A file is as compiled if it is no newer than the table says, or else if its content still hashes to
+// what `.rattlegraph/exact.seen` noted while it was.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -64,6 +65,71 @@ impl Names {
     }
 }
 
+/// FNV-1a.
+fn hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |sum, &byte| (sum ^ u64::from(byte)).wrapping_mul(0x100000001b3))
+}
+
+/// Each file's hash from when it was last known to be as compiled at a given time.
+struct Seen<'a> {
+    root: &'a Path,
+    noted: HashMap<(String, u64), u64>,
+    /// The entries this table still asks about, and whether any is new.
+    kept: HashMap<(String, u64), u64>,
+    answered: HashMap<(String, u64), bool>,
+    grew: bool,
+}
+
+impl<'a> Seen<'a> {
+    fn load(root: &'a Path) -> Seen<'a> {
+        let text = fs::read_to_string(root.join(".rattlegraph").join("exact.seen")).unwrap_or_default();
+        let noted = text
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split('\t');
+                let file = fields.next()?;
+                let time = fields.next()?.parse().ok()?;
+                let sum = fields.next()?.parse().ok()?;
+                Some(((file.to_string(), time), sum))
+            })
+            .collect();
+        Seen { root, noted, kept: HashMap::new(), answered: HashMap::new(), grew: false }
+    }
+
+    /// Whether `file` is as it was compiled at `compiled`. `modified` is its time now.
+    fn unchanged(&mut self, file: &str, compiled: u64, modified: Option<u64>) -> bool {
+        let key = (file.to_string(), compiled);
+        if let Some(&answer) = self.answered.get(&key) {
+            return answer;
+        }
+        let untouched = modified.is_some_and(|source| source <= compiled);
+        let noted = self.noted.get(&key).copied();
+        let sum = match noted {
+            Some(sum) if untouched => Some(sum),
+            _ => fs::read(self.root.join(file)).ok().map(|bytes| hash(&bytes)),
+        };
+        let answer = untouched || (noted.is_some() && noted == sum);
+        if let Some(keep) = noted.or(if untouched { sum } else { None }) {
+            self.grew |= noted.is_none();
+            self.kept.insert(key.clone(), keep);
+        }
+        self.answered.insert(key, answer);
+        answer
+    }
+
+    /// Failing to write only means that a later touch of a file can't be told from an edit.
+    fn save(&self) {
+        if !self.grew {
+            return;
+        }
+        let mut text = String::new();
+        for ((file, time), sum) in &self.kept {
+            text.push_str(&format!("{file}\t{time}\t{sum}\n"));
+        }
+        let _ = fs::write(self.root.join(".rattlegraph").join("exact.seen"), text);
+    }
+}
+
 impl Exact {
     /// Reads `root`'s table, if it has one. `modified` is a source file's time in seconds.
     pub fn load(
@@ -71,6 +137,7 @@ impl Exact {
         symbols: &[Symbol],
         modified: impl Fn(&str) -> Option<u64>,
     ) -> Exact {
+        let mut seen = Seen::load(root);
         let mut out = Exact::default();
         let Ok(table) = fs::read_to_string(path(root)) else { return out };
         let names = Names::new(symbols);
@@ -85,7 +152,7 @@ impl Exact {
                 for &idx in names.of(first) {
                     let Some(sym) = symbols.get(idx) else { continue };
                     out.mapped.insert(idx);
-                    if modified(&sym.file).is_some_and(|source| source <= compiled) {
+                    if seen.unchanged(&sym.file, compiled, modified(&sym.file)) {
                         out.covered.insert(idx);
                     }
                 }
@@ -105,6 +172,7 @@ impl Exact {
                 }
             }
         }
+        seen.save();
         out
     }
 

@@ -102,26 +102,24 @@ were absent (some of those being the text search's own mistakes).
 ## Compiler-exact references
 
 ```bash
-scripts/exact.sh WORKSPACE [RATTLE_CHECKOUT]
+scripts/exact.sh WORKSPACE [PATTERN]     # PATTERN defaults to //...
 ```
 
 writes `WORKSPACE/.rattlegraph/exact.tsv`: what each function refers to, read from
-the MIR that builds leave in `bazel-bin` (`.rtb` files), so method calls and
-same-named functions are told apart by type. The reader (`refs/`) uses the
-compiler's private crates, so the script copies it into the Rattle checkout
-(`rattle/playground/rg_refs`, added to that checkout's `.git/info/exclude`) and
-builds it there with `--check_visibility=false`. Run the script again after a
-build to refresh the table.
+compiled MIR (`.rtb` files), so method calls and same-named functions are told
+apart by type. The script first compiles every library under `PATTERN`, tests
+included, without proving anything. The reader (`refs/`) uses the compiler's
+private crates, so the script copies it into the Rattle checkout (`RATTLE`, by
+default `../rattle`; the copy is `rattle/playground/rg_refs`, added to its
+`.git/info/exclude`) and builds it there with `--check_visibility=false`.
 
-A function gets exact answers only if it is in the table and its source file is
-no newer than the compiled file it was read from. Everything else, including all
-`.antt`, is matched by scope as above. So:
+A function gets exact answers only if it is in the table and its file is as it
+was compiled: not newer, or with the same content as when rattlegraph last saw
+it that way (noted in `.rattlegraph/exact.seen`). Everything else, including all
+`.antt`, is matched by scope as above. Run the script again to cover edited
+files.
 
-- A crate that was never built isn't covered.
-- Test functions are only in `.tests.rtb` files, which a plain build of a
-  library's proofs doesn't necessarily refresh.
-- A file whose time moved without its content changing (a branch switch, say)
-  counts as edited, and Bazel may not rewrite its compiled file.
+`scripts/test_exact.sh` checks the reading of the table and the fall-back.
 
 `status` reports how many functions are covered. On the Rattle compiler checkout
 (with part of it built) that was 26,447, and over 40 sampled method names the

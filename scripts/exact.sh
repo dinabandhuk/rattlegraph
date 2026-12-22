@@ -1,15 +1,17 @@
 #!/bin/sh
-# Writes WORKSPACE/.rattlegraph/exact.tsv, the compiler's own references, from the compiled files that
-# builds have left in WORKSPACE/bazel-bin. Build what you want covered first.
+# Writes WORKSPACE/.rattlegraph/exact.tsv, the compiler's own references.
 #
-#   scripts/exact.sh WORKSPACE [RATTLE_CHECKOUT]
+#   scripts/exact.sh WORKSPACE [PATTERN]      (PATTERN defaults to //...)
 #
-# The reader uses the compiler's private crates, so it is copied into the Rattle checkout
-# (rattle/playground/rg_refs, which the checkout's git is told to ignore) and built there.
+# It first compiles every library under PATTERN, tests included, without proving anything, and reads
+# just what that build leaves. The reader uses the compiler's private crates, so it is copied into the
+# Rattle checkout (rattle/playground/rg_refs, which the checkout's git is told to ignore) and built
+# there. RATTLE names the checkout; by default it is the one beside this repository.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
-workspace=$(cd "${1:?usage: exact.sh WORKSPACE [RATTLE_CHECKOUT]}" && pwd)
-checkout=$(cd "${2:-$here/../rattle}" && pwd)
+workspace=$(cd "${1:?usage: exact.sh WORKSPACE [PATTERN]}" && pwd)
+pattern=${2:-//...}
+checkout=$(cd "${RATTLE:-$here/../rattle}" && pwd)
 into=$checkout/rattle/playground/rg_refs
 
 mkdir -p "$into/src"
@@ -19,12 +21,20 @@ exclude=$checkout/.git/info/exclude
 [ ! -f "$exclude" ] || grep -qx 'rattle/playground/rg_refs/' "$exclude" || echo 'rattle/playground/rg_refs/' >>"$exclude"
 (cd "$checkout/rattle" && bazel build --check_visibility=false //playground/rg_refs:refs)
 
-# The workspace's own crates are read in full; its dependencies only for their names.
-list() { find -H "$workspace/bazel-bin" -name '*.rtb' ! -path '*.runfiles/*' ! -path '*/playground/rg_refs/*' "$@"; }
 mkdir -p "$workspace/.rattlegraph"
 out=$workspace/.rattlegraph/exact.tsv
-# Word splitting is meant: bazel-bin paths have no spaces.
-"$checkout/rattle/bazel-bin/playground/rg_refs/refs" \
-    $(list ! -path "$workspace/bazel-bin/external/*") -n $(list -path "$workspace/bazel-bin/external/*") >"$out.new"
+cd "$workspace"
+targets=$(bazel query "kind('^_library rule', $pattern)" | grep -v '^//playground/rg_refs:' || true)
+[ -n "$targets" ] || { echo "no libraries under $pattern" >&2; exit 1; }
+# A file edited from here on is newer than this, and so counts as changed.
+started=$(date +%s)
+# Target names have no spaces, nor do Bazel's output paths.
+bazel build --output_groups=code $targets
+root=$(bazel info execution_root)
+files=$(bazel cquery --output_groups=code --output=files "set($targets)" | grep '\.rtb$')
+# The workspace's own crates are read in full; its dependencies only for their names.
+own=$(echo "$files" | grep -v '/external/' | sed "s|^|$root/|")
+deps=$(echo "$files" | grep '/external/' | sed "s|^|$root/|" || true)
+"$checkout/rattle/bazel-bin/playground/rg_refs/refs" -t "$started" $own -n $deps >"$out.new"
 mv "$out.new" "$out"
 echo "$(grep -c '^has' "$out") functions covered in $out"
