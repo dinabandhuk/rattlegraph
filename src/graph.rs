@@ -219,6 +219,13 @@ fn discover(root: &Path, dir: &Path, out: &mut Vec<Discovered>) {
     }
 }
 
+/// Identity of the file at `path` as (mtime secs, mtime nanos, size), if it can be read.
+pub fn file_id(path: &Path) -> Option<(u64, u32, u64)> {
+    let metadata = fs::metadata(path).ok()?;
+    let since = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((since.as_secs(), since.subsec_nanos(), metadata.len()))
+}
+
 fn stamp_matches(a: &FileStamp, b: &FileStamp) -> bool {
     a.secs == b.secs && a.nanos == b.nanos && a.size == b.size
 }

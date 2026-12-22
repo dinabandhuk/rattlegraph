@@ -37,7 +37,7 @@ bazel build //:rattlegraph
 
 ```sh
 rattlegraph status  [--root PATH]          # symbol/edge counts for a repo
-rattlegraph explore NAME [--root PATH]     # a symbol's definition(s), signature, callers, callees
+rattlegraph explore NAME [--root PATH]     # a symbol's definition(s), source, callers, callees
 rattlegraph search QUERY [--root PATH]     # substring search over names and signatures
 ```
 
@@ -61,10 +61,16 @@ memory from the previous call is reused directly — no file-watcher, no
 stale-index risk between calls, and no full cache reload paid on every
 single query either.
 
+`explore` shows source (up to 60 lines) and call edges for the first 3
+matches and only the location of the others. If
+the server's binary is rebuilt while it is running, every answer starts with
+a warning to reconnect it (`/mcp` in Claude Code).
+
 Register it with Claude Code:
 
 ```sh
-claude mcp add -s user rattlegraph -- /path/to/rattlegraph/bazel-bin/rattlegraph mcp
+claude mcp add-json -s user rattlegraph \
+  '{"type":"stdio","command":"/path/to/rattlegraph/bazel-bin/rattlegraph","args":["mcp"],"alwaysLoad":true}'
 ```
 
 User scope makes it available in any project on this machine; the server

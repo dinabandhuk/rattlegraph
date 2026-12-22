@@ -17,7 +17,8 @@ fi
 
 echo "Registering MCP server 'rattlegraph' (user scope) -> $BIN mcp"
 claude mcp remove -s user rattlegraph >/dev/null 2>&1 || true
-claude mcp add -s user rattlegraph -- "$BIN" mcp
+# alwaysLoad puts the tools in context at startup; deferred tools tend to go unused.
+claude mcp add-json -s user rattlegraph "{\"type\":\"stdio\",\"command\":\"$BIN\",\"args\":[\"mcp\"],\"alwaysLoad\":true}"
 
 echo "Done. 'rattlegraph' is now available as an MCP server in any project."
 echo "It indexes whichever directory Claude Code launches it from."

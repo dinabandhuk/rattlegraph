@@ -6,6 +6,7 @@
 // only when something on disk actually changed, so there's no need for a file watcher: edits
 // made between calls are always picked up, without paying a full rebuild when nothing moved.
 
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
@@ -42,7 +43,7 @@ fn tool_def(name: &str, description: &str, param_name: &str, param_description: 
 fn tools_list_result() -> Json {
     let explore = tool_def(
         "rattlegraph_explore",
-        "Look up a Rattle/.rt or AnTT/.antt symbol by exact name: its definition location(s), raw signature, crate, and (scope-aware, best-effort) callers and callees.",
+        "Look up a Rattle/.rt or AnTT/.antt symbol by exact name: its definition location(s), crate, source (up to 60 lines) and (scope-aware, best-effort) callers and callees; for a name with more than 3 matches, the others are listed by location only.",
         "name",
         "exact symbol name",
     );
@@ -82,7 +83,50 @@ fn text_result(text: String) -> Json {
     )])
 }
 
-fn explore_text(graph: &Graph, name: &str) -> String {
+// Only this many matches get source and call edges, each body cut off at this many lines; the
+// rest are listed by location, so a common name doesn't bury the answer.
+const DETAILED_MATCHES: usize = 3;
+const BODY_LINES: usize = 60;
+
+/// The source of symbol `idx`: from its own line up to the next indexed symbol in the same file,
+/// minus the trailing blank, comment and attribute lines that introduce that next one.
+fn body_of(root: &Path, graph: &Graph, idx: usize) -> String {
+    let sym = &graph.symbols[idx];
+    let text = match fs::read_to_string(root.join(&sym.file)) {
+        Ok(t) => t,
+        Err(_) => return String::new(),
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = (sym.line as usize).saturating_sub(1);
+    let mut end = lines.len();
+    for other in &graph.symbols {
+        if other.file == sym.file && other.line > sym.line {
+            end = end.min((other.line as usize).saturating_sub(1));
+        }
+    }
+    while end > start {
+        let last = lines.get(end - 1).map(|l| l.trim()).unwrap_or("");
+        let introduces_next = last.is_empty()
+            || last.starts_with("//")
+            || last.starts_with("--")
+            || last.starts_with("#[");
+        if !introduces_next {
+            break;
+        }
+        end -= 1;
+    }
+    let shown = end.min(start + BODY_LINES);
+    let mut out = String::new();
+    for i in start..shown {
+        out.push_str(&format!("{:>6}  {}\n", i + 1, lines.get(i).copied().unwrap_or("")));
+    }
+    if end > shown {
+        out.push_str(&format!("        ... {} more lines, through line {}\n", end - shown, end));
+    }
+    out
+}
+
+pub fn explore_text(root: &Path, graph: &Graph, name: &str) -> String {
     let idxs = match graph.by_name.get(name) {
         Some(v) => v.clone(),
         None => return format!("no symbol named `{}`", name),
@@ -95,16 +139,25 @@ fn explore_text(graph: &Graph, name: &str) -> String {
     const EXPLORE_CAP: usize = 20;
     if total > EXPLORE_CAP {
         out.push_str(&format!(
-            "{} symbols named `{}` -- showing the first {}; narrow the query (e.g. by crate or file) to see others\n\n",
-            total, name, EXPLORE_CAP
+            "{} symbols named `{}` -- listing the first {}, in detail for the first {}\n\n",
+            total, name, EXPLORE_CAP, DETAILED_MATCHES
         ));
     }
-    for idx in idxs.into_iter().take(EXPLORE_CAP) {
+    for (nth, idx) in idxs.into_iter().take(EXPLORE_CAP).enumerate() {
         let sym = &graph.symbols[idx];
         out.push_str(&format!(
-            "{} [{}]  {}:{}  (crate {})\n    {}\n",
-            sym.name, sym.kind, sym.file, sym.line, sym.crate_name, sym.signature.trim()
+            "{} [{}]  {}:{}  (crate {})\n",
+            sym.name, sym.kind, sym.file, sym.line, sym.crate_name
         ));
+        if nth >= DETAILED_MATCHES {
+            continue;
+        }
+        let body = body_of(root, graph, idx);
+        if body.is_empty() {
+            out.push_str(&format!("    {}\n", sym.signature.trim()));
+        } else {
+            out.push_str(&body);
+        }
         let callers = graph.callers_of(idx);
         if !callers.is_empty() {
             out.push_str("  called by:");
@@ -151,11 +204,11 @@ fn status_text(graph: &Graph) -> String {
     )
 }
 
-fn call_tool(graph: &Graph, name: &str, arguments: &Json) -> Json {
+fn call_tool(root: &Path, graph: &Graph, name: &str, arguments: &Json) -> Json {
     match name {
         "rattlegraph_explore" => {
             let sym = arguments.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            text_result(explore_text(graph, sym))
+            text_result(explore_text(root, graph, sym))
         }
         "rattlegraph_search" => {
             let query = arguments.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -164,6 +217,20 @@ fn call_tool(graph: &Graph, name: &str, arguments: &Json) -> Json {
         "rattlegraph_status" => text_result(status_text(graph)),
         other => text_result(format!("unknown tool `{}`", other)),
     }
+}
+
+/// Prefixes every text block of a tool result with `warning`.
+fn with_warning(result: Json, warning: &str) -> Json {
+    let text = result
+        .get("content")
+        .and_then(|c| match c {
+            Json::Array(items) => items.first(),
+            _ => None,
+        })
+        .and_then(|item| item.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+    text_result(format!("{}\n\n{}", warning, text))
 }
 
 fn send(id: &Json, field: &str, value: Json) {
@@ -194,6 +261,9 @@ fn respond_error(id: &Json, code: i32, message: &str) {
 
 pub fn serve(root: &Path) {
     let stdin = io::stdin();
+    // A rebuild replaces the binary on disk, but this process keeps running the old code.
+    let exe = std::env::current_exe().ok();
+    let started_as = exe.as_deref().and_then(graph::file_id);
     // Kept across calls within this process and reused as-is whenever `graph::is_unchanged`
     // says nothing on disk moved -- a stat-only walk, versus `build_graph_cached`'s real cost
     // (reloading cache.bin, reconstructing every Symbol) which a long session would otherwise
@@ -263,7 +333,16 @@ pub fn serve(root: &Path) {
                         cached_graph = Some(graph::build_graph_cached(root));
                     }
                     let fresh = cached_graph.as_ref().unwrap();
-                    respond(id, call_tool(fresh, name, arguments));
+                    let mut result = call_tool(root, fresh, name, arguments);
+                    let on_disk = exe.as_deref().and_then(graph::file_id);
+                    if started_as.is_some() && on_disk != started_as {
+                        result = with_warning(
+                            result,
+                            "WARNING: this rattlegraph server is older than its binary on disk, so \
+                             answers may be wrong. Reconnect it with /mcp.",
+                        );
+                    }
+                    respond(id, result);
                 }
             }
             "ping" => {

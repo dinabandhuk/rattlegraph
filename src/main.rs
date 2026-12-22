@@ -41,49 +41,6 @@ fn cmd_status(graph: &Graph) {
     outln!("raw call sites: {}", graph.raw_call_count());
 }
 
-fn cmd_explore(graph: &Graph, name: &str) {
-    let idxs = match graph.by_name.get(name) {
-        Some(v) => v.clone(),
-        None => {
-            outln!("no symbol named `{}`", name);
-            return;
-        }
-    };
-    // See mcp.rs's explore_text for why this is capped: an unbounded loop here turns one query
-    // for a common bare name into a full caller+callee resolution per match, which can be
-    // hundreds of them in a large repo.
-    let total = idxs.len();
-    const EXPLORE_CAP: usize = 20;
-    if total > EXPLORE_CAP {
-        outln!(
-            "{} symbols named `{}` -- showing the first {}; narrow the query to see others\n",
-            total, name, EXPLORE_CAP
-        );
-    }
-    for idx in idxs.into_iter().take(EXPLORE_CAP) {
-        let sym = &graph.symbols[idx];
-        outln!("{} [{}]  {}:{}  (crate {})", sym.name, sym.kind, sym.file, sym.line, sym.crate_name);
-        outln!("    {}", sym.signature.trim());
-        let callers = graph.callers_of(idx);
-        if !callers.is_empty() {
-            out!("  called by:");
-            for &c in callers.iter().take(20) {
-                out!(" {}({}:{})", graph.symbols[c].name, graph.symbols[c].file, graph.symbols[c].line);
-            }
-            outln!("");
-        }
-        let callees = graph.callees_of(idx);
-        if !callees.is_empty() {
-            out!("  calls:");
-            for &c in callees.iter().take(20) {
-                out!(" {}", graph.symbols[c].name);
-            }
-            outln!("");
-        }
-        outln!("");
-    }
-}
-
 fn cmd_search(graph: &Graph, query: &str) {
     let (found, truncated) = graph.search(query, 50);
     for &idx in &found {
@@ -147,7 +104,7 @@ fn main() -> ExitCode {
                 usage();
                 return ExitCode::FAILURE;
             }
-            cmd_explore(&built, &positional[1]);
+            out!("{}", mcp::explore_text(&root, &built, &positional[1]));
         }
         "search" => {
             if positional.len() < 2 {
