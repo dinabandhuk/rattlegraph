@@ -4,6 +4,7 @@
 use std::sync::Mutex;
 
 use crate::intern::Interner;
+use crate::scan::{self, CallRef};
 
 #[derive(Clone)]
 pub struct RawAnchor {
@@ -11,6 +12,9 @@ pub struct RawAnchor {
     pub kind: String,
     pub line: u32,
     pub signature: String,
+    /// The type of the enclosing `impl`, or empty.
+    pub owner: String,
+    pub has_self: bool,
 }
 
 fn is_ident_char(c: u8) -> bool {
@@ -110,12 +114,71 @@ fn signature_at(lines: &[&str], line_idx: usize) -> String {
     lines[line_idx..end].join(" ")
 }
 
+/// The type a top-level `impl` line implements for.
+fn impl_type(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("unsafe ").unwrap_or(line).strip_prefix("impl")?;
+    let mut rest = rest.trim_start();
+    if rest.starts_with('<') {
+        let mut depth = 0usize;
+        let mut end = 0;
+        for (i, c) in rest.char_indices() {
+            if c == '<' {
+                depth = depth.saturating_add(1);
+            } else if c == '>' && !rest.get(..i).unwrap_or("").ends_with('-') {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = i.saturating_add(1);
+                    break;
+                }
+            }
+        }
+        rest = rest.get(end..).unwrap_or("").trim_start();
+    }
+    if let Some(at) = rest.find(" for ") {
+        rest = rest.get(at.saturating_add(5)..).unwrap_or("").trim_start();
+    }
+    let path: &str = rest.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).next().unwrap_or("");
+    let name = path.rsplit("::").next().unwrap_or("");
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Whether the parameter list in `signature` starts with a `self` receiver.
+fn takes_self(signature: &str) -> bool {
+    // Past `fn `, so `pub(crate)` isn't taken for the list, and past generics such as `<F: Fn(u8)>`.
+    let after = match signature.find("fn ") {
+        Some(at) => signature.get(at.saturating_add(3)..).unwrap_or(""),
+        None => return false,
+    };
+    let mut depth = 0usize;
+    let mut previous = ' ';
+    let mut params = "";
+    for (i, c) in after.char_indices() {
+        match c {
+            '<' => depth = depth.saturating_add(1),
+            '>' if previous != '-' => depth = depth.saturating_sub(1),
+            '(' if depth == 0 => {
+                params = after.get(i.saturating_add(1)..).unwrap_or("");
+                break;
+            }
+            _ => {}
+        }
+        previous = c;
+    }
+    let first = params.split(|c| c == ',' || c == ')' || c == ':').next().unwrap_or("");
+    first.split(|c: char| c == '&' || c.is_whitespace()).any(|word| word == "self")
+}
+
 /// Finds `fn`, and top-level type and constant, anchors in a `.rt`/`.rs` file, tagged with any `#[attr]` written
 /// directly above.
 pub fn find_rt_anchors(text: &str) -> Vec<RawAnchor> {
     let lines: Vec<&str> = text.lines().collect();
     let mut anchors = Vec::new();
     let mut pending_attrs: Vec<String> = Vec::new();
+    let mut owner = String::new();
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("#[") {
@@ -129,6 +192,13 @@ pub fn find_rt_anchors(text: &str) -> Vec<RawAnchor> {
         }
         // Types only at top level: one declared inside a body would cut that function's calls short.
         let top_level = trimmed.len() == line.len();
+        if top_level {
+            if let Some(name) = impl_type(trimmed) {
+                owner = name;
+            } else if trimmed.starts_with('}') {
+                owner.clear();
+            }
+        }
         let found = past_modifiers(trimmed).and_then(|rest| {
             if let Some(name) = name_after_keyword(rest, "fn ") {
                 return Some((name, "fn"));
@@ -157,6 +227,8 @@ pub fn find_rt_anchors(text: &str) -> Vec<RawAnchor> {
                 kind,
                 line: (i + 1) as u32,
                 signature: signature_at(&lines, i),
+                owner: if top_level { String::new() } else { owner.clone() },
+                has_self: keyword == "fn" && takes_self(&signature_at(&lines, i)),
             });
             pending_attrs = Vec::new();
         } else {
@@ -193,6 +265,8 @@ pub fn find_antt_anchors(text: &str) -> Vec<RawAnchor> {
                 kind: kind.to_string(),
                 line: (i + 1) as u32,
                 signature: signature_at(&lines, i),
+                owner: String::new(),
+                has_self: false,
             });
         }
     }
@@ -238,6 +312,8 @@ pub struct RawCall {
     pub caller_index: u32,
     pub name: u32,
     pub qualifier: Option<u32>,
+    /// `scan::METHOD` or 0.
+    pub flags: u8,
 }
 
 /// The end of the quoted literal that starts at `at`, if one does: a string, or a character such
@@ -335,6 +411,7 @@ pub fn without_comments(text: &str, antt: bool) -> String {
 /// already-interned common name rather than growing the table).
 pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor], antt: bool, interner: &Mutex<Interner>) -> Vec<RawCall> {
     let code = without_comments(text, antt);
+    let (code, imports) = if antt { (code, scan::Imports::default()) } else { scan::take_imports(&code) };
     let lines: Vec<&str> = code.lines().collect();
     let mut out = Vec::new();
     for (pos, anchor) in anchors.iter().enumerate() {
@@ -349,9 +426,10 @@ pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor], antt: bool, inte
         let body = lines[start..end].join("\n");
         // One entry per distinct reference: queries dedup callers and callees anyway, so
         // repeats within one definition only cost memory and disk.
-        let mut refs: Vec<(u32, Option<u32>)> = Vec::new();
-        for call in find_calls(&body, antt) {
-            if call.name == anchor.name {
+        let mut refs: Vec<(u32, Option<u32>, u8)> = Vec::new();
+        let found = if antt { antt_references(&body) } else { scan::rt_references(&body, &imports, &anchor.owner) };
+        for call in found {
+            if call.name == anchor.name && call.qualifier.is_none() && call.flags == 0 {
                 continue;
             }
             let (name_id, qualifier_id) = {
@@ -360,125 +438,67 @@ pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor], antt: bool, inte
                 let qualifier_id = call.qualifier.as_deref().map(|q| guard.intern(q));
                 (name_id, qualifier_id)
             };
-            refs.push((name_id, qualifier_id));
+            refs.push((name_id, qualifier_id, call.flags));
         }
         refs.sort_unstable();
         refs.dedup();
-        for (name, qualifier) in refs {
+        for (name, qualifier, flags) in refs {
             out.push(RawCall {
                 caller_index: pos as u32,
                 name,
                 qualifier,
+                flags,
             });
         }
     }
     out
 }
 
-pub struct CallRef {
-    pub name: String,
-    /// `Some(qualifier)` for `qualifier::name` or `Rattle.qualifier.specs.name` /
-    /// `Rattle.qualifier.types.name` style fully-qualified references.
-    pub qualifier: Option<String>,
-}
-
-/// Scans `body` for identifier occurrences, each with its qualifier if one precedes it.
-pub fn find_calls(body: &str, antt: bool) -> Vec<CallRef> {
+/// The references in one `.antt` definition: every name, with the dotted path before it.
+fn antt_references(body: &str) -> Vec<CallRef> {
     let bytes = body.as_bytes();
-    // In `.antt`, every byte of a name character counts, including each byte of a multi-byte one.
-    let mut antt_mask: Vec<bool> = Vec::new();
-    if antt {
-        antt_mask = vec![false; bytes.len()];
-        for (at, c) in body.char_indices() {
-            if is_antt_name_char(c) {
-                for k in at..at + c.len_utf8() {
-                    antt_mask[k] = true;
-                }
+    // Every byte of a name character counts, including each byte of a multi-byte one.
+    let mut mask = vec![false; bytes.len()];
+    for (at, c) in body.char_indices() {
+        if is_antt_name_char(c) {
+            for k in at..at + c.len_utf8() {
+                mask[k] = true;
             }
         }
     }
-    let part = |k: usize| if antt { antt_mask[k] } else { is_ident_char(bytes[k]) };
+    let part = |k: usize| mask[k];
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if part(i) {
-            let start = i;
-            while i < bytes.len() && part(i) {
-                i += 1;
-            }
-            // Both ends are ident-char-run boundaries (ASCII), so this is always valid UTF-8,
-            // but `.get` (not indexing) keeps that a guarantee rather than an assumption: the
-            // source has plenty of multi-byte characters (ℕ, ≡, λ, 𝓁, ...) elsewhere in the file.
-            let name = match body.get(start..i) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            // Walk backward over a `.`- or `::`-joined identifier chain immediately preceding
-            // this token, collecting its segments closest-to-farthest, then reverse them. Byte
-            // comparisons only (never a `&str` slice) while probing, since `j`/`k` aren't known
-            // to be char boundaries until an ASCII `:` or `.` confirms one side of them.
-            let mut j = start;
-            let mut segments: Vec<&str> = Vec::new();
-            loop {
-                if j >= 2 && bytes[j - 2] == b':' && bytes[j - 1] == b':' {
-                    let mut k = j - 2;
-                    while k > 0 && part(k - 1) {
-                        k -= 1;
-                    }
-                    if k < j - 2 {
-                        match body.get(k..j - 2) {
-                            Some(seg) => {
-                                segments.push(seg);
-                                j = k;
-                                continue;
-                            }
-                            None => break,
-                        }
-                    }
-                    break;
-                }
-                if j >= 1 && bytes[j - 1] == b'.' {
-                    let mut k = j - 1;
-                    while k > 0 && part(k - 1) {
-                        k -= 1;
-                    }
-                    if k < j - 1 {
-                        match body.get(k..j - 1) {
-                            Some(seg) => {
-                                segments.push(seg);
-                                j = k;
-                                continue;
-                            }
-                            None => break,
-                        }
-                    }
-                    break;
-                }
-                break;
-            }
-            segments.reverse();
-
-            let qualifier = if segments.first() == Some(&"Rattle") && segments.len() >= 2 {
-                Some(segments[1].to_string())
-            } else if segments.len() == 1 {
-                Some(segments[0].to_string())
-            } else {
-                None
-            };
-
-            // Punctuation such as `:`, `=` or `→` is a name to AnTT, but never one to look up.
-            if !name.bytes().any(|b| b.is_ascii_alphanumeric()) {
-                continue;
-            }
-
-            out.push(CallRef {
-                name: name.to_string(),
-                qualifier,
-            });
-        } else {
+        if !part(i) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && part(i) {
             i += 1;
         }
+        let mut j = start;
+        while j >= 1 && bytes[j - 1] == b'.' {
+            let mut k = j - 1;
+            while k > 0 && part(k - 1) {
+                k -= 1;
+            }
+            if k == j - 1 {
+                break;
+            }
+            j = k;
+        }
+        let name = match body.get(start..i) {
+            Some(s) => s,
+            None => continue,
+        };
+        // Punctuation such as `:`, `=` or `→` is a name to AnTT, but never one to look up.
+        if !name.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let qualifier = if j < start { body.get(j..start - 1).map(scan::spec_path) } else { None };
+        out.push(CallRef { name: name.to_string(), qualifier, flags: 0 });
     }
     out
 }

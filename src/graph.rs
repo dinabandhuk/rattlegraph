@@ -9,12 +9,14 @@ use std::time::UNIX_EPOCH;
 
 use std::sync::Mutex;
 
-use crate::cache::{self, CachedFile, FileStamp};
+use crate::cache::{self, CachedFile, FileStamp, METHOD_BIT};
 use crate::intern::Interner;
 use crate::parse::{
-    crate_leaf, crate_of, find_antt_anchors, find_calls_per_anchor, find_rt_anchors, RawAnchor, RawCall,
+    crate_of, find_antt_anchors, find_calls_per_anchor, find_rt_anchors, RawAnchor, RawCall,
 };
+use crate::resolve::{Candidates, Edges};
 use crate::revindex::RevIndex;
+use crate::scan::METHOD;
 
 #[derive(Clone)]
 pub struct Symbol {
@@ -29,6 +31,8 @@ pub struct Symbol {
     /// found inside this symbol, so `callees_of` can pick this symbol's own calls straight out
     /// of `files[&self.file].calls` without a second, separately-stored copy of them.
     local_index: u32,
+    pub owner: String,
+    pub has_self: bool,
 }
 
 /// Resolves call edges on demand instead of materializing them for every symbol in the repo.
@@ -44,7 +48,6 @@ pub struct Symbol {
 pub struct Graph {
     pub symbols: Vec<Symbol>,
     pub by_name: HashMap<String, Vec<usize>>,
-    by_crate_name: HashMap<(String, String), Vec<usize>>,
     files: cache::Cache,
     revindex: RevIndex,
     interner: Interner,
@@ -58,12 +61,11 @@ impl Graph {
         self.files.values().map(|f| f.calls.len()).sum()
     }
 
-    /// Symbols `idx` calls, scope-resolved. Only ever looks at `idx`'s own call sites (typically
-    /// a handful, picked out of its own file's calls by `local_index`) -- never the rest of the
-    /// repo.
-    pub fn callees_of(&self, idx: usize) -> Vec<usize> {
+    /// Symbols `idx` calls. Only ever looks at `idx`'s own call sites (picked out of its own
+    /// file's calls by `local_index`) -- never the rest of the repo.
+    pub fn callees_of(&self, idx: usize) -> Edges {
         let sym = &self.symbols[idx];
-        let mut out = Vec::new();
+        let mut out = Edges::default();
         if let Some(cached) = self.files.get(&sym.file) {
             for call in &cached.calls {
                 if call.caller_index != sym.local_index {
@@ -71,11 +73,13 @@ impl Graph {
                 }
                 let name = self.interner.resolve(call.name);
                 let qualifier = call.qualifier.map(|q| self.interner.resolve(q));
-                out.extend(resolve_callees(&self.by_name, &self.by_crate_name, &self.symbols, idx, name, qualifier));
+                let candidates = Candidates::new(&self.symbols, &self.by_name, name);
+                let found = candidates.resolve(sym, name, qualifier, call.flags & METHOD != 0);
+                out.sure.extend(found.sure.into_iter().filter(|&c| c != idx));
+                out.maybe.extend(found.maybe.into_iter().filter(|&c| c != idx));
             }
         }
-        out.sort_unstable();
-        out.dedup();
+        out.tidy();
         out
     }
 
@@ -116,30 +120,43 @@ impl Graph {
         (out, truncated)
     }
 
-    /// Symbols that call `idx`, scope-resolved. Looks only at call sites that raw-reference
-    /// `idx`'s own name (one seek into `revindex`) -- bounded by how common that one name is,
-    /// not by the repo's total call count -- then applies the same scope check each candidate
-    /// would get from `callees_of`, keeping only the ones that actually resolve to `idx`.
-    pub fn callers_of(&self, idx: usize) -> Vec<usize> {
+    /// Symbols that call `idx`. Looks only at call sites that mention `idx`'s own name (one seek
+    /// into `revindex`), then resolves each the way `callees_of` would, keeping those that reach
+    /// `idx`. Call sites that read alike from the same file resolve alike, so that is done once.
+    pub fn callers_of(&self, idx: usize) -> Edges {
         let name = &self.symbols[idx].name;
+        let mut out = Edges::default();
         let name_id = match self.interner.lookup(name) {
             Some(id) => id,
-            None => return Vec::new(),
+            None => return out,
         };
-        let mut out = Vec::new();
-        for (caller_idx, qualifier_id) in self.revindex.lookup(name_id) {
-            if caller_idx == idx {
+        let candidates = Candidates::new(&self.symbols, &self.by_name, name);
+        let mut seen: HashMap<(&str, &str, Option<u32>, bool), (bool, bool)> = HashMap::new();
+        for (packed, qualifier_id) in self.revindex.lookup(name_id) {
+            let method = packed & METHOD_BIT as usize != 0;
+            let caller = packed & !(METHOD_BIT as usize);
+            if caller == idx {
                 continue;
             }
-            let qualifier = qualifier_id.map(|q| self.interner.resolve(q));
-            let resolved =
-                resolve_callees(&self.by_name, &self.by_crate_name, &self.symbols, caller_idx, name, qualifier);
-            if resolved.contains(&idx) {
-                out.push(caller_idx);
+            let from = &self.symbols[caller];
+            let key = (from.file.as_str(), from.owner.as_str(), qualifier_id, method);
+            let (sure, maybe) = match seen.get(&key) {
+                Some(&found) => found,
+                None => {
+                    let qualifier = qualifier_id.map(|q| self.interner.resolve(q));
+                    let found = candidates.resolve(from, name, qualifier, method);
+                    let reaches = (found.sure.contains(&idx), found.maybe.contains(&idx));
+                    seen.insert(key, reaches);
+                    reaches
+                }
+            };
+            if sure {
+                out.sure.push(caller);
+            } else if maybe {
+                out.maybe.push(caller);
             }
         }
-        out.sort_unstable();
-        out.dedup();
+        out.tidy();
         out
     }
 }
@@ -148,6 +165,13 @@ struct Discovered {
     relative: String,
     absolute: PathBuf,
     stamp: FileStamp,
+}
+
+/// Whether a directory named `build` holds build output. A module (under `src/`) or a package
+/// (with its own build file) of that name is source.
+fn is_output_dir(root: &Path, path: &Path) -> bool {
+    let is_module = path.strip_prefix(root).unwrap_or(path).components().any(|c| c.as_os_str() == "src");
+    !is_module && !["BUILD.bazel", "BUILD", "Cargo.toml"].iter().any(|f| fs::metadata(path.join(f)).is_ok())
 }
 
 fn discover(root: &Path, dir: &Path, out: &mut Vec<Discovered>) {
@@ -175,7 +199,7 @@ fn discover(root: &Path, dir: &Path, out: &mut Vec<Discovered>) {
             || name.starts_with('.')
             || name == "target"
             || name == "node_modules"
-            || name == "build"
+            || (name == "build" && is_output_dir(root, &path))
         {
             continue;
         }
@@ -289,45 +313,6 @@ fn parse_in_parallel(
     })
 }
 
-// Above this many same-named candidates, "all candidates" stops being useful signal and starts
-// being pure cost: a bare, unqualified reference to a name this common (`new`, `fmt`, `check`, ...
-// in a large codebase) is genuinely ambiguous, so it's left unresolved rather than attributed to
-// every same-named symbol in the repo. Qualified and same-crate lookups below are unaffected --
-// they're O(1) via `by_crate_name`, not subject to this cap, and resolve the common case cheaply
-// regardless of how common the bare name is elsewhere.
-const AMBIGUOUS_FALLBACK_CAP: usize = 40;
-
-fn resolve_callees(
-    by_name: &HashMap<String, Vec<usize>>,
-    by_crate_name: &HashMap<(String, String), Vec<usize>>,
-    symbols: &[Symbol],
-    caller_idx: usize,
-    name: &str,
-    qualifier: Option<&str>,
-) -> Vec<usize> {
-    if let Some(q) = qualifier {
-        if let Some(v) = by_crate_name.get(&(q.to_lowercase(), name.to_string())) {
-            let filtered: Vec<usize> = v.iter().copied().filter(|&c| c != caller_idx).collect();
-            if !filtered.is_empty() {
-                return filtered;
-            }
-        }
-    }
-    let caller_leaf = crate_leaf(&symbols[caller_idx].crate_name).to_lowercase();
-    if let Some(v) = by_crate_name.get(&(caller_leaf, name.to_string())) {
-        let filtered: Vec<usize> = v.iter().copied().filter(|&c| c != caller_idx).collect();
-        if !filtered.is_empty() {
-            return filtered;
-        }
-    }
-    match by_name.get(name) {
-        Some(v) if v.len() <= AMBIGUOUS_FALLBACK_CAP => {
-            v.iter().copied().filter(|&c| c != caller_idx).collect()
-        }
-        _ => Vec::new(),
-    }
-}
-
 /// Cheap check for whether anything on disk has changed since `graph` was built: a `discover()`
 /// walk (stat calls only, no parsing or deserialization) plus a stamp comparison against what's
 /// already resident in `graph.files`. Lets a long-running server (see mcp.rs's `serve`) skip the
@@ -409,6 +394,8 @@ pub fn build_graph_cached(root: &Path) -> Graph {
                 line: anchor.line,
                 signature: anchor.signature.clone(),
                 local_index: local_index as u32,
+                owner: anchor.owner.clone(),
+                has_self: anchor.has_self,
             });
         }
         new_cache.insert(
@@ -439,7 +426,11 @@ pub fn build_graph_cached(root: &Path) -> Graph {
         RevIndex::build(root, || {
             new_cache.iter().flat_map(|(path, cached)| {
                 let base = file_bases[path];
-                cached.calls.iter().map(move |call| (call.name, base + call.caller_index, call.qualifier))
+                cached.calls.iter().map(move |call| {
+                    // The index has no room for flags, and symbol numbers leave the top bit free.
+                    let method = if call.flags & METHOD != 0 { METHOD_BIT } else { 0 };
+                    (call.name, (base + call.caller_index) | method, call.qualifier)
+                })
             })
         })
     } else {
@@ -447,17 +438,13 @@ pub fn build_graph_cached(root: &Path) -> Graph {
     };
 
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(symbols.len());
-    let mut by_crate_name: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (idx, sym) in symbols.iter().enumerate() {
         by_name.entry(sym.name.clone()).or_insert_with(Vec::new).push(idx);
-        let leaf = crate_leaf(&sym.crate_name).to_lowercase();
-        by_crate_name.entry((leaf, sym.name.clone())).or_insert_with(Vec::new).push(idx);
     }
 
     Graph {
         symbols,
         by_name,
-        by_crate_name,
         files: new_cache,
         revindex,
         interner,

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use crate::scan::METHOD;
 use crate::intern::Interner;
 use crate::parse::{RawAnchor, RawCall};
 
@@ -12,7 +13,9 @@ use crate::parse::{RawAnchor, RawCall};
 // once), not a String per occurrence -- at tens of millions of calls, that was the dominant
 // memory cost. An older-format file is simply treated as absent (full reparse once), never
 // misread.
-const MAGIC: &[u8; 4] = b"RGC7";
+/// Set on a stored caller number when the call is a method call.
+pub const METHOD_BIT: u32 = 1 << 31;
+const MAGIC: &[u8; 4] = b"RGC9";
 
 pub struct FileStamp {
     pub secs: u64,
@@ -135,7 +138,9 @@ fn load_bytes(bytes: &[u8]) -> Option<(Cache, Interner)> {
             let kind = reader.str()?;
             let line = reader.u32()?;
             let signature = reader.str()?;
-            anchors.push(RawAnchor { name, kind, line, signature });
+            let owner = reader.str()?;
+            let has_self = reader.u32()? != 0;
+            anchors.push(RawAnchor { name, kind, line, signature, owner, has_self });
         }
         let call_count = reader.u32()?;
         let mut calls = Vec::with_capacity(call_count as usize);
@@ -143,7 +148,9 @@ fn load_bytes(bytes: &[u8]) -> Option<(Cache, Interner)> {
             let caller_index = reader.u32()?;
             let name = reader.u32()?;
             let qualifier = reader.opt_u32()?;
-            calls.push(RawCall { caller_index, name, qualifier });
+            let flags = if caller_index & METHOD_BIT != 0 { METHOD } else { 0 };
+            let caller_index = caller_index & !METHOD_BIT;
+            calls.push(RawCall { caller_index, name, qualifier, flags });
         }
         cache.insert(
             path,
@@ -176,7 +183,7 @@ fn measure(cache: &Cache, interner: &Interner) -> usize {
         size += 8 + 4 + 8; // stamp: secs, nanos, size
         size += 4;
         for anchor in &file.anchors {
-            size += str_size(&anchor.name) + str_size(&anchor.kind) + 4 + str_size(&anchor.signature);
+            size += str_size(&anchor.name) + str_size(&anchor.kind) + 4 + str_size(&anchor.signature) + str_size(&anchor.owner) + 4;
         }
         size += 4;
         for call in &file.calls {
@@ -206,10 +213,13 @@ pub fn save(root: &Path, cache: &Cache, interner: &Interner) {
             writer.str(&anchor.kind);
             writer.u32(anchor.line);
             writer.str(&anchor.signature);
+            writer.str(&anchor.owner);
+            writer.u32(u32::from(anchor.has_self));
         }
         writer.u32(file.calls.len() as u32);
         for call in &file.calls {
-            writer.u32(call.caller_index);
+            let method = if call.flags & METHOD != 0 { METHOD_BIT } else { 0 };
+            writer.u32(call.caller_index | method);
             writer.u32(call.name);
             writer.opt_u32(call.qualifier);
         }

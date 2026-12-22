@@ -42,9 +42,9 @@ rattlegraph search QUERY [--root PATH]     # substring search over names and sig
 ```
 
 `--root` defaults to the current directory. Discovery skips hidden
-directories, `bazel-*`, `target`, `node_modules`, and `build` (a Rattle
-repo's own compiler/bootstrap output, not source — see "How it stays
-fast" below).
+directories, `bazel-*`, `target`, `node_modules`, and `build` when it holds
+output: a `build` directory under `src/`, or with its own `BUILD.bazel`,
+`BUILD` or `Cargo.toml`, is source and is indexed.
 
 ## MCP server
 
@@ -77,6 +77,28 @@ User scope makes it available in any project on this machine; the server
 indexes whatever directory Claude Code launches it from (no fixed `--root`
 needed). See `scripts/install.sh` for a one-line build-and-register.
 
+## How callers are resolved
+
+`explore` separates what scoping settles from what only the name suggests.
+
+- **called by / calls:** the reference picks out one definition, through a
+  path (`grow::may_grow`, `Type::name`, `specs.name`), the same file, a
+  `use` import or re-export, or being the only one of that name in the
+  crate. A method call counts when it is on `self`, or when its crate has
+  the only method of that name anywhere and the name isn't a common
+  standard-library one.
+- **possibly called by / possibly calls:** the name fits but nothing above
+  settles it: most method calls across crates (receivers aren't typed),
+  and paths through a crate known by another name than its directory's.
+  Names with more than 40 candidates are left out altogether.
+
+Local variables, parameters, fields and module path segments are not
+references. There is no type checking or macro expansion, so check the call
+site before relying on an edge. Against a text search on 120 uniquely named
+functions of the Rattle compiler, 331 of 387 callers appeared under "called
+by", with none the search didn't also find, 45 more under "possibly", and 11
+were absent (some of those being the text search's own mistakes).
+
 ## How it stays fast — and light
 
 - **Persistent, incremental cache** (`.rattlegraph/cache.bin` in the
@@ -106,13 +128,6 @@ needed). See `scripts/install.sh` for a one-line build-and-register.
   built once per change with only distinct-name-sized bookkeeping
   resident, read back later via a single seek, never the rest of the
   repo's calls.
-- **Scope-aware call edges**: a qualifier-chain scanner recognizes
-  `mod::name` and `Rattle.mod.specs.name`/`types.name`-style references and
-  resolves them to the crate they actually name, preferring same-crate
-  candidates before falling back to "all candidates with this name" —
-  avoiding the false cross-crate fan-out a bare name-token match produces
-  (e.g. every crate's own `is_valid` no longer looks like it calls every
-  other crate's `is_valid`).
 - **Parallel parsing** across `std::thread::available_parallelism()` via
   `std::thread::scope`.
 - Byte-level scanning throughout (no regex), a compact binary cache (not
@@ -123,10 +138,10 @@ needed). See `scripts/install.sh` for a one-line build-and-register.
 
 Built and verified end-to-end against the real `iso20022` repo (CLI +
 MCP smoke tests) and against the much larger `rattle/rattle` compiler
-repo itself as a genuine stress test — not a toy benchmark: 264,634
-symbols and 7.4 million distinct (definition, referenced name) pairs,
-under active memory monitoring. Peak RSS is ~565MB cold and ~450MB warm.
-A cold (re)index takes ~10 seconds; a warm one (nothing changed since last
+repo itself as a genuine stress test — not a toy benchmark: 266,542
+symbols and 7.0 million distinct (definition, referenced name) pairs,
+under active memory monitoring. Peak RSS is ~600MB cold and ~465MB warm.
+A cold (re)index takes ~11 seconds; a warm one (nothing changed since last
 run) ~2 seconds — `revindex.bin` is loaded (its small header only), not
 rebuilt, and `cache.bin` isn't rewritten either. Hand-rolled
 JSON parser/serializer and MCP implementation (no SDK — Rattle has no
@@ -140,11 +155,8 @@ AnTT's own name characters (`append-nil` is one name). Record fields are not
 indexed.
 
 Known imprecisions, by design, not yet fixed:
-- A local variable that shares its name with a definition reads as a call
-  to it.
-- Call-edge resolution is still a best-effort heuristic, not real
-  scope/import resolution — it can still be wrong across files that
-  genuinely shadow a qualifier.
+- Caller resolution is by scope, not by type (see "How callers are
+  resolved"); `.antt` `open`/`use` imports are not followed.
 - No multi-root / workspace support — one `--root` per process.
 - `.rattlegraph/revindex.bin` is rebuilt in full whenever a file's
   content actually changes, not incrementally per changed file — a

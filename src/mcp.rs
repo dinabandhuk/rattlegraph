@@ -43,7 +43,7 @@ fn tool_def(name: &str, description: &str, param_name: &str, param_description: 
 fn tools_list_result() -> Json {
     let explore = tool_def(
         "rattlegraph_explore",
-        "Look up a Rattle/.rt or AnTT/.antt symbol by exact name: its definition location(s), crate, source (up to 60 lines) and (scope-aware, best-effort) callers and callees; for a name with more than 3 matches, the others are listed by location only.",
+        "Look up a Rattle/.rt or AnTT/.antt symbol by exact name: its definition location(s), crate, source (up to 60 lines) and callers and callees (resolved by scope and imports; uncertain ones are listed separately as \"possibly\"); for a name with more than 3 matches, the others are listed by location only.",
         "name",
         "exact symbol name",
     );
@@ -126,6 +126,27 @@ fn body_of(root: &Path, graph: &Graph, idx: usize) -> String {
     out
 }
 
+/// Appends `  label: name ...`, saying how many are left out past the first 20.
+fn push_list(out: &mut String, graph: &Graph, label: &str, list: &[usize], located: bool) {
+    const SHOWN: usize = 20;
+    if list.is_empty() {
+        return;
+    }
+    out.push_str(&format!("  {}:", label));
+    for &c in list.iter().take(SHOWN) {
+        let sym = &graph.symbols[c];
+        if located {
+            out.push_str(&format!(" {}({}:{})", sym.name, sym.file, sym.line));
+        } else {
+            out.push_str(&format!(" {}", sym.name));
+        }
+    }
+    if list.len() > SHOWN {
+        out.push_str(&format!(" (+{} more)", list.len() - SHOWN));
+    }
+    out.push('\n');
+}
+
 pub fn explore_text(root: &Path, graph: &Graph, name: &str) -> String {
     let idxs = match graph.by_name.get(name) {
         Some(v) => v.clone(),
@@ -159,21 +180,11 @@ pub fn explore_text(root: &Path, graph: &Graph, name: &str) -> String {
             out.push_str(&body);
         }
         let callers = graph.callers_of(idx);
-        if !callers.is_empty() {
-            out.push_str("  called by:");
-            for &c in callers.iter().take(20) {
-                out.push_str(&format!(" {}({}:{})", graph.symbols[c].name, graph.symbols[c].file, graph.symbols[c].line));
-            }
-            out.push('\n');
-        }
+        push_list(&mut out, graph, "called by", &callers.sure, true);
+        push_list(&mut out, graph, "possibly called by", &callers.maybe, true);
         let callees = graph.callees_of(idx);
-        if !callees.is_empty() {
-            out.push_str("  calls:");
-            for &c in callees.iter().take(20) {
-                out.push_str(&format!(" {}", graph.symbols[c].name));
-            }
-            out.push('\n');
-        }
+        push_list(&mut out, graph, "calls", &callees.sure, false);
+        push_list(&mut out, graph, "possibly calls", &callees.maybe, false);
         out.push('\n');
     }
     out
