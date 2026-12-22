@@ -10,6 +10,7 @@ use std::time::UNIX_EPOCH;
 use std::sync::Mutex;
 
 use crate::cache::{self, CachedFile, FileStamp, METHOD_BIT};
+use crate::exact::{self, Exact};
 use crate::intern::Interner;
 use crate::parse::{
     crate_of, find_antt_anchors, find_calls_per_anchor, find_rt_anchors, RawAnchor, RawCall,
@@ -51,6 +52,9 @@ pub struct Graph {
     files: cache::Cache,
     revindex: RevIndex,
     interner: Interner,
+    pub exact: Exact,
+    /// `exact.tsv` as it was when read.
+    exact_id: Option<(u64, u32, u64)>,
 }
 
 impl Graph {
@@ -79,6 +83,8 @@ impl Graph {
                 out.maybe.extend(found.maybe.into_iter().filter(|&c| c != idx));
             }
         }
+        out.tidy();
+        self.exact.correct_callees(idx, &mut out);
         out.tidy();
         out
     }
@@ -156,6 +162,8 @@ impl Graph {
                 out.maybe.push(caller);
             }
         }
+        out.tidy();
+        self.exact.correct_callers(idx, &mut out);
         out.tidy();
         out
     }
@@ -321,7 +329,7 @@ fn parse_in_parallel(
 pub fn is_unchanged(root: &Path, graph: &Graph) -> bool {
     let mut discovered = Vec::new();
     discover(root, root, &mut discovered);
-    if discovered.len() != graph.files.len() {
+    if discovered.len() != graph.files.len() || file_id(&exact::path(root)) != graph.exact_id {
         return false;
     }
     discovered.iter().all(|file| {
@@ -442,7 +450,12 @@ pub fn build_graph_cached(root: &Path) -> Graph {
         by_name.entry(sym.name.clone()).or_insert_with(Vec::new).push(idx);
     }
 
+    let exact_id = file_id(&exact::path(root));
+    let exact = Exact::load(root, &symbols, |file| new_cache.get(file).map(|f| f.stamp.secs));
+
     Graph {
+        exact,
+        exact_id,
         symbols,
         by_name,
         files: new_cache,

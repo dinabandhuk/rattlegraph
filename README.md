@@ -99,6 +99,35 @@ functions of the Rattle compiler, 331 of 387 callers appeared under "called
 by", with none the search didn't also find, 45 more under "possibly", and 11
 were absent (some of those being the text search's own mistakes).
 
+## Compiler-exact references
+
+```bash
+scripts/exact.sh WORKSPACE [RATTLE_CHECKOUT]
+```
+
+writes `WORKSPACE/.rattlegraph/exact.tsv`: what each function refers to, read from
+the MIR that builds leave in `bazel-bin` (`.rtb` files), so method calls and
+same-named functions are told apart by type. The reader (`refs/`) uses the
+compiler's private crates, so the script copies it into the Rattle checkout
+(`rattle/playground/rg_refs`, added to that checkout's `.git/info/exclude`) and
+builds it there with `--check_visibility=false`. Run the script again after a
+build to refresh the table.
+
+A function gets exact answers only if it is in the table and its source file is
+no newer than the compiled file it was read from. Everything else, including all
+`.antt`, is matched by scope as above. So:
+
+- A crate that was never built isn't covered.
+- Test functions are only in `.tests.rtb` files, which a plain build of a
+  library's proofs doesn't necessarily refresh.
+- A file whose time moved without its content changing (a branch switch, say)
+  counts as edited, and Bazel may not rewrite its compiled file.
+
+`status` reports how many functions are covered. On the Rattle compiler checkout
+(with part of it built) that was 26,447, and over 40 sampled method names the
+callers listed as certain went from 451 to 1,041. Loading the table added about
+0.8s to startup there.
+
 ## How it stays fast — and light
 
 - **Persistent, incremental cache** (`.rattlegraph/cache.bin` in the

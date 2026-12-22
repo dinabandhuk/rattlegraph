@@ -1,0 +1,19 @@
+load("//bazel:rules.bzl", "rattle_binary")
+
+# Reads the MIR that a build leaves beside each crate (NAME.rtb) and prints who calls whom, as the
+# compiler resolved it. The compiler's crates are private to its own workspace, so build with
+# --check_visibility=false (see scripts/exact.sh). Not proved.
+rattle_binary(
+    name = "refs",
+    cc_deps = [],
+    proved = False,
+    tags = ["manual"],
+    deps = [
+        "//compiler/backend/bodies:mir_library",
+        "//compiler/backend/codegen",
+        "//compiler/base",
+        "//compiler/cli",
+        "//compiler/mir",
+        "//library/std",
+    ],
+)

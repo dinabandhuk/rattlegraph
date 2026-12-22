@@ -411,7 +411,7 @@ pub fn without_comments(text: &str, antt: bool) -> String {
 /// already-interned common name rather than growing the table).
 pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor], antt: bool, interner: &Mutex<Interner>) -> Vec<RawCall> {
     let code = without_comments(text, antt);
-    let (code, imports) = if antt { (code, scan::Imports::default()) } else { scan::take_imports(&code) };
+    let (code, imports) = if antt { scan::take_antt_imports(&code) } else { scan::take_imports(&code) };
     let lines: Vec<&str> = code.lines().collect();
     let mut out = Vec::new();
     for (pos, anchor) in anchors.iter().enumerate() {
@@ -427,7 +427,7 @@ pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor], antt: bool, inte
         // One entry per distinct reference: queries dedup callers and callees anyway, so
         // repeats within one definition only cost memory and disk.
         let mut refs: Vec<(u32, Option<u32>, u8)> = Vec::new();
-        let found = if antt { antt_references(&body) } else { scan::rt_references(&body, &imports, &anchor.owner) };
+        let found = if antt { antt_references(&body, &imports) } else { scan::rt_references(&body, &imports, &anchor.owner) };
         for call in found {
             if call.name == anchor.name && call.qualifier.is_none() && call.flags == 0 {
                 continue;
@@ -455,7 +455,7 @@ pub fn find_calls_per_anchor(text: &str, anchors: &[RawAnchor], antt: bool, inte
 }
 
 /// The references in one `.antt` definition: every name, with the dotted path before it.
-fn antt_references(body: &str) -> Vec<CallRef> {
+fn antt_references(body: &str, imports: &scan::Imports) -> Vec<CallRef> {
     let bytes = body.as_bytes();
     // Every byte of a name character counts, including each byte of a multi-byte one.
     let mut mask = vec![false; bytes.len()];
@@ -497,8 +497,9 @@ fn antt_references(body: &str) -> Vec<CallRef> {
         if !name.bytes().any(|b| b.is_ascii_alphanumeric()) {
             continue;
         }
-        let qualifier = if j < start { body.get(j..start - 1).map(scan::spec_path) } else { None };
-        out.push(CallRef { name: name.to_string(), qualifier, flags: 0 });
+        let qualifier = if j < start { body.get(j..start - 1).map(|q| q.to_string()) } else { None };
+        let (name, qualifier) = imports.antt(name, qualifier);
+        out.push(CallRef { name, qualifier, flags: 0 });
     }
     out
 }

@@ -39,14 +39,14 @@ fn same_name(a: &str, b: &str) -> bool {
 }
 
 /// The path a symbol is named by: its crate, then its modules (`a/src/x/y.rt` is `a, x, y`).
-fn module_path(sym: &Symbol) -> Vec<&str> {
+pub fn module_path(sym: &Symbol) -> Vec<&str> {
     let mut out = vec![crate_leaf(&sym.crate_name)];
     let inside = sym.file.get(sym.crate_name.len()..).unwrap_or("").trim_start_matches('/');
     let mut parts = inside.split('/');
     if matches!(parts.next(), Some("src" | "specs" | "lemmas" | "proofs")) {
         for part in parts {
             let stem = part.split('.').next().unwrap_or(part);
-            if !matches!(stem, "lib" | "main" | "mod") {
+            if !matches!(stem, "lib" | "Lib" | "main" | "mod") {
                 out.push(stem);
             }
         }

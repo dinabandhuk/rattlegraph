@@ -208,10 +208,11 @@ fn search_text(graph: &Graph, query: &str) -> String {
 
 fn status_text(graph: &Graph) -> String {
     format!(
-        "symbols: {}\ndistinct names: {}\nraw call sites: {}",
+        "symbols: {}\ndistinct names: {}\nraw call sites: {}\nfunctions with compiler-exact references: {}",
         graph.symbols.len(),
         graph.by_name.len(),
-        graph.raw_call_count()
+        graph.raw_call_count(),
+        graph.exact.covered_count()
     )
 }
 

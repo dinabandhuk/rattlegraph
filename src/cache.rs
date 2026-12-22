@@ -15,7 +15,7 @@ use crate::parse::{RawAnchor, RawCall};
 // misread.
 /// Set on a stored caller number when the call is a method call.
 pub const METHOD_BIT: u32 = 1 << 31;
-const MAGIC: &[u8; 4] = b"RGC9";
+const MAGIC: &[u8; 4] = b"RGCa";
 
 pub struct FileStamp {
     pub secs: u64,

@@ -151,6 +151,72 @@ pub fn take_imports(code: &str) -> (String, Imports) {
     (out, imports)
 }
 
+/// Reads the `open` and `use` declarations of comment-free `.antt` code (`from M use a, b`,
+/// `open M`), and returns the code with them blanked, line for line.
+pub fn take_antt_imports(code: &str) -> (String, Imports) {
+    let mut imports = Imports::default();
+    let mut out = String::with_capacity(code.len());
+    // The declaration being collected, if it goes on past its first line.
+    let mut pending = String::new();
+    for line in code.lines() {
+        let mut trimmed = line.trim();
+        // `ghost { from M use x };` inside `.rt`-style wrappers, and `pub from`.
+        trimmed = trimmed.strip_prefix("pub ").unwrap_or(trimmed).trim_start();
+        let starts = trimmed.starts_with("from ") || trimmed.starts_with("open ") || trimmed.starts_with("use ");
+        let continues = !pending.is_empty() && line.starts_with(char::is_whitespace);
+        if continues {
+            pending.push(' ');
+            pending.push_str(trimmed);
+        } else {
+            add_antt(&mut imports, &pending);
+            pending.clear();
+            if starts {
+                pending.push_str(trimmed);
+            } else {
+                out.push_str(line);
+            }
+        }
+        out.push('\n');
+    }
+    add_antt(&mut imports, &pending);
+    if !imports.globs.is_empty() {
+        imports.glob_qualifier = Some(format!("*{}", imports.globs.join(",")));
+    }
+    (out, imports)
+}
+
+fn add_antt(imports: &mut Imports, declaration: &str) {
+    let mut words = declaration.split_whitespace();
+    let (Some(head), Some(module)) = (words.next(), words.next()) else { return };
+    if head == "open" && !declaration.contains(" use ") {
+        imports.globs.push(module.to_string());
+        return;
+    }
+    let Some(at) = declaration.find(" use ") else { return };
+    for part in declaration.get(at.saturating_add(5)..).unwrap_or("").split([',', '(', ')']) {
+        let mut words = part.split_whitespace();
+        let Some(original) = words.next() else { continue };
+        let local = match (words.next(), words.next()) {
+            (Some("as"), Some(alias)) => alias,
+            _ => original,
+        };
+        imports.names.insert(local.to_string(), (module.to_string(), original.to_string()));
+    }
+}
+
+impl Imports {
+    /// What a reference in `.antt` means once imports are applied: its name and qualifier.
+    pub fn antt(&self, name: &str, qualifier: Option<String>) -> (String, Option<String>) {
+        match qualifier {
+            Some(path) => (name.to_string(), Some(spec_path(&path))),
+            None => match self.names.get(name) {
+                Some((module, original)) => (original.clone(), Some(module.clone())),
+                None => (name.to_string(), self.glob_qualifier.clone()),
+            },
+        }
+    }
+}
+
 /// Lowercase names in `pattern` that it binds: not paths, types, constructors or field names.
 fn bind_pattern<'a>(pattern: &'a str, locals: &mut HashSet<&'a str>) {
     let bytes = pattern.as_bytes();

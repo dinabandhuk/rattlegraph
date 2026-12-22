@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod cache;
+mod exact;
 mod graph;
 mod intern;
 mod json;
@@ -41,6 +42,7 @@ fn cmd_status(graph: &Graph) {
     outln!("symbols: {}", graph.symbols.len());
     outln!("distinct names: {}", graph.by_name.len());
     outln!("raw call sites: {}", graph.raw_call_count());
+    outln!("functions with compiler-exact references: {}", graph.exact.covered_count());
 }
 
 fn cmd_search(graph: &Graph, query: &str) {
