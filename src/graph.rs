@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::UNIX_EPOCH;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::cache::{self, CachedFile, FileStamp, METHOD_BIT};
 use crate::exact::{self, Exact};
@@ -23,8 +23,9 @@ use crate::scan::METHOD;
 pub struct Symbol {
     pub name: String,
     pub kind: String,
-    pub file: String,
-    pub crate_name: String,
+    /// Shared by every symbol of one file.
+    pub file: Arc<str>,
+    pub crate_name: Arc<str>,
     pub line: u32,
     pub signature: String,
     /// Position within `file`'s own anchor list -- matches `RawCall::caller_index` for calls
@@ -69,7 +70,7 @@ impl Graph {
     pub fn callees_of(&self, idx: usize) -> Edges {
         let sym = &self.symbols[idx];
         let mut out = Edges::default();
-        if let Some(cached) = self.files.get(&sym.file) {
+        if let Some(cached) = self.files.get(&*sym.file) {
             for call in &cached.calls {
                 if call.caller_index != sym.local_index {
                     continue;
@@ -152,7 +153,7 @@ impl Graph {
                 continue;
             }
             let from = &self.symbols[caller];
-            let key = (from.file.as_str(), from.owner.as_str(), qualifier_id, method);
+            let key = (&*from.file, from.owner.as_str(), qualifier_id, method);
             let (sure, maybe) = match seen.get(&key) {
                 Some(&found) => found,
                 None => {
@@ -446,12 +447,13 @@ pub fn build_graph_cached(root: &Path) -> Graph {
             Some(cached) => std::mem::take(&mut cached.anchors),
             None => continue,
         };
-        let crate_name = crate_of(&file.relative).to_string();
+        let path: Arc<str> = Arc::from(file.relative.as_str());
+        let crate_name: Arc<str> = Arc::from(crate_of(&file.relative));
         for (local_index, anchor) in anchors.into_iter().enumerate() {
             symbols.push(Symbol {
                 name: anchor.name,
                 kind: anchor.kind,
-                file: file.relative.clone(),
+                file: path.clone(),
                 crate_name: crate_name.clone(),
                 line: anchor.line,
                 signature: anchor.signature,

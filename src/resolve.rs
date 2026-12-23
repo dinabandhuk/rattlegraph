@@ -130,8 +130,8 @@ impl<'a> Candidates<'a> {
                 out.methods.push(c);
             } else if sym.owner.is_empty() {
                 out.bare[language].push(c);
-                out.bare_by_file.entry(sym.file.as_str()).or_insert_with(Vec::new).push(c);
-                out.bare_by_crate[language].entry(sym.crate_name.as_str()).or_insert_with(Vec::new).push(c);
+                out.bare_by_file.entry(&*sym.file).or_insert_with(Vec::new).push(c);
+                out.bare_by_crate[language].entry(&*sym.crate_name).or_insert_with(Vec::new).push(c);
             }
             let path = module_path(sym);
             if let Some(last) = path.last() {
@@ -235,7 +235,7 @@ impl<'a> Candidates<'a> {
 
     fn bare_name(&self, caller: &Symbol, globs: Option<&str>) -> Edges {
         let language = usize::from(is_antt(caller));
-        if let Some(here) = self.bare_by_file.get(caller.file.as_str()) {
+        if let Some(here) = self.bare_by_file.get(&*caller.file) {
             return Edges { sure: here.clone(), maybe: Vec::new() };
         }
         if let Some(globs) = globs {
@@ -258,7 +258,7 @@ impl<'a> Candidates<'a> {
                 return self.settle(caller, globbed);
             }
         }
-        match self.bare_by_crate[language].get(caller.crate_name.as_str()).map(|v| v.as_slice()) {
+        match self.bare_by_crate[language].get(&*caller.crate_name).map(|v| v.as_slice()) {
             Some(&[only]) => Edges { sure: vec![only], maybe: Vec::new() },
             Some(near) => maybe(near.iter().copied()),
             None => maybe(self.bare[language].iter().copied()),

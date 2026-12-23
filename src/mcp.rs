@@ -92,7 +92,7 @@ const BODY_LINES: usize = 60;
 /// minus the trailing blank, comment and attribute lines that introduce that next one.
 fn body_of(root: &Path, graph: &Graph, idx: usize) -> String {
     let sym = &graph.symbols[idx];
-    let text = match fs::read_to_string(root.join(&sym.file)) {
+    let text = match fs::read_to_string(root.join(&*sym.file)) {
         Ok(t) => t,
         Err(_) => return String::new(),
     };
