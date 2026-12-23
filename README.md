@@ -52,6 +52,10 @@ output: a `build` directory under `src/`, or with its own `BUILD.bazel`,
 rattlegraph mcp [--root PATH]
 ```
 
+`explore` lists callers and callees nearest first (same file, then same crate,
+then shared folders), and names each callee once with how many symbols of that
+name it may mean.
+
 Speaks newline-delimited JSON-RPC over stdio (`initialize`, `tools/list`,
 `tools/call`). Exposes three tools: `rattlegraph_explore`,
 `rattlegraph_search`, `rattlegraph_status`. The index is checked (a cheap

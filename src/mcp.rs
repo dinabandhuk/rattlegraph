@@ -6,11 +6,13 @@
 // only when something on disk actually changed, so there's no need for a file watcher: edits
 // made between calls are always picked up, without paying a full rebuild when nothing moved.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-use crate::graph::{self, Graph};
+use crate::graph::{self, Graph, Symbol};
 use crate::json::Json;
 
 fn tool_def(name: &str, description: &str, param_name: &str, param_description: &str) -> Json {
@@ -126,23 +128,56 @@ fn body_of(root: &Path, graph: &Graph, idx: usize) -> String {
     out
 }
 
-/// Appends `  label: name ...`, saying how many are left out past the first 20.
+/// `list` with the symbols nearest to `from` first: those of its file, then of its crate, then by
+/// how many directories they share with it. A guess is likelier the nearer it is.
+fn nearest_first(graph: &Graph, from: &Symbol, list: &[usize]) -> Vec<usize> {
+    let mut ranked: Vec<(bool, bool, Reverse<usize>, usize)> = list
+        .iter()
+        .map(|&c| {
+            let sym = &graph.symbols[c];
+            let shared = from.file.split('/').zip(sym.file.split('/')).take_while(|(a, b)| a == b).count();
+            (sym.file != from.file, sym.crate_name != from.crate_name, Reverse(shared), c)
+        })
+        .collect();
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, _, _, c)| c).collect()
+}
+
+/// Appends `  label: name ...`, saying how many are left out past the first 20. A located list
+/// names each symbol with its place; the others name each name once, with how many symbols of
+/// that name it stands for.
 fn push_list(out: &mut String, graph: &Graph, label: &str, list: &[usize], located: bool) {
     const SHOWN: usize = 20;
     if list.is_empty() {
         return;
     }
-    out.push_str(&format!("  {}:", label));
-    for &c in list.iter().take(SHOWN) {
-        let sym = &graph.symbols[c];
-        if located {
-            out.push_str(&format!(" {}({}:{})", sym.name, sym.file, sym.line));
-        } else {
-            out.push_str(&format!(" {}", sym.name));
+    let mut entries: Vec<String> = Vec::new();
+    if located {
+        for &c in list {
+            let sym = &graph.symbols[c];
+            entries.push(format!("{}({}:{})", sym.name, sym.file, sym.line));
+        }
+    } else {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for &c in list {
+            *counts.entry(graph.symbols[c].name.as_str()).or_insert(0) += 1;
+        }
+        for &c in list {
+            let name = graph.symbols[c].name.as_str();
+            match counts.remove(name) {
+                Some(1) => entries.push(name.to_string()),
+                Some(n) => entries.push(format!("{}(\u{d7}{})", name, n)),
+                None => {}
+            }
         }
     }
-    if list.len() > SHOWN {
-        out.push_str(&format!(" (+{} more)", list.len() - SHOWN));
+    out.push_str(&format!("  {}:", label));
+    for entry in entries.iter().take(SHOWN) {
+        out.push(' ');
+        out.push_str(entry);
+    }
+    if entries.len() > SHOWN {
+        out.push_str(&format!(" (+{} more)", entries.len() - SHOWN));
     }
     out.push('\n');
 }
@@ -180,11 +215,11 @@ pub fn explore_text(root: &Path, graph: &Graph, name: &str) -> String {
             out.push_str(&body);
         }
         let callers = graph.callers_of(idx);
-        push_list(&mut out, graph, "called by", &callers.sure, true);
-        push_list(&mut out, graph, "possibly called by", &callers.maybe, true);
+        push_list(&mut out, graph, "called by", &nearest_first(graph, sym, &callers.sure), true);
+        push_list(&mut out, graph, "possibly called by", &nearest_first(graph, sym, &callers.maybe), true);
         let callees = graph.callees_of(idx);
-        push_list(&mut out, graph, "calls", &callees.sure, false);
-        push_list(&mut out, graph, "possibly calls", &callees.maybe, false);
+        push_list(&mut out, graph, "calls", &nearest_first(graph, sym, &callees.sure), false);
+        push_list(&mut out, graph, "possibly calls", &nearest_first(graph, sym, &callees.maybe), false);
         out.push('\n');
     }
     out
