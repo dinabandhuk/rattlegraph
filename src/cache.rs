@@ -2,7 +2,8 @@
 // from). Keyed by (relative path, mtime, size) per file so unchanged files are never re-parsed.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use crate::scan::METHOD;
@@ -60,34 +61,38 @@ impl Writer {
     }
 }
 
-struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+/// Reads the file as it goes, so loading never holds the whole of it beside what it builds.
+struct Reader {
+    src: BufReader<File>,
+    /// Bytes not yet read, which bounds every length the file states.
+    left: u64,
 }
 
-impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Reader<'a> {
-        Reader { buf, pos: 0 }
+impl Reader {
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let mut bytes = [0u8; N];
+        self.src.read_exact(&mut bytes).ok()?;
+        self.left = self.left.checked_sub(N as u64)?;
+        Some(bytes)
     }
     fn u32(&mut self) -> Option<u32> {
-        let bytes = self.buf.get(self.pos..self.pos + 4)?;
-        self.pos += 4;
-        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+        Some(u32::from_le_bytes(self.array::<4>()?))
     }
     fn u64(&mut self) -> Option<u64> {
-        let bytes = self.buf.get(self.pos..self.pos + 8)?;
-        self.pos += 8;
-        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+        Some(u64::from_le_bytes(self.array::<8>()?))
     }
     fn str(&mut self) -> Option<String> {
         let len = self.u32()? as usize;
-        let bytes = self.buf.get(self.pos..self.pos + len)?;
-        self.pos += len;
-        String::from_utf8(bytes.to_vec()).ok()
+        if len as u64 > self.left {
+            return None;
+        }
+        let mut bytes = vec![0u8; len];
+        self.src.read_exact(&mut bytes).ok()?;
+        self.left -= len as u64;
+        String::from_utf8(bytes).ok()
     }
     fn opt_u32(&mut self) -> Option<Option<u32>> {
-        let tag = *self.buf.get(self.pos)?;
-        self.pos += 1;
+        let [tag] = self.array::<1>()?;
         match tag {
             0 => Some(None),
             1 => Some(Some(self.u32()?)),
@@ -104,19 +109,16 @@ pub fn cache_path(root: &Path) -> std::path::PathBuf {
 /// failure, or an older cache format, returns a fresh empty cache and interner -- a cold full
 /// reparse, not a crash.
 pub fn load(root: &Path) -> (Cache, Interner) {
-    let path = cache_path(root);
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
-        Err(_) => return (Cache::new(), Interner::new()),
-    };
-    load_bytes(&bytes).unwrap_or_else(|| (Cache::new(), Interner::new()))
+    load_file(&cache_path(root)).unwrap_or_else(|| (Cache::new(), Interner::new()))
 }
 
-fn load_bytes(bytes: &[u8]) -> Option<(Cache, Interner)> {
-    if bytes.len() < 4 || &bytes[0..4] != MAGIC {
+fn load_file(path: &Path) -> Option<(Cache, Interner)> {
+    let file = File::open(path).ok()?;
+    let left = file.metadata().ok()?.len();
+    let mut reader = Reader { src: BufReader::new(file), left };
+    if &reader.array::<4>()? != MAGIC {
         return None;
     }
-    let mut reader = Reader::new(&bytes[4..]);
     let intern_count = reader.u32()?;
     let mut strings = Vec::with_capacity(intern_count as usize);
     for _ in 0..intern_count {
