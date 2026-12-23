@@ -22,7 +22,6 @@ use crate::scan::METHOD;
 #[derive(Clone)]
 pub struct Symbol {
     pub name: String,
-    pub name_lower: String,
     pub kind: String,
     pub file: String,
     pub crate_name: String,
@@ -96,11 +95,19 @@ impl Graph {
         let mut ranked: [Vec<usize>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let mut truncated = false;
         for (idx, sym) in self.symbols.iter().enumerate() {
-            let rank = if sym.name_lower == q {
+            // Most names are lowercase already, and so need no copy.
+            let folded;
+            let name = if sym.name.bytes().any(|b| !b.is_ascii() || b.is_ascii_uppercase()) {
+                folded = sym.name.to_lowercase();
+                folded.as_str()
+            } else {
+                sym.name.as_str()
+            };
+            let rank = if name == q {
                 0
-            } else if sym.name_lower.starts_with(&q) {
+            } else if name.starts_with(&q) {
                 1
-            } else if sym.name_lower.contains(&q) {
+            } else if name.contains(&q) {
                 2
             } else if ranked[3].len() <= limit && sym.signature.to_lowercase().contains(&q) {
                 3
@@ -374,7 +381,7 @@ pub fn build_graph_cached(root: &Path) -> Graph {
         freshly_parsed.into_iter().map(|(idx, a, c)| (idx, (a, c))).collect();
 
     let mut new_cache: cache::Cache = HashMap::with_capacity(discovered.len());
-    let mut symbols: Vec<Symbol> = Vec::new();
+    let mut symbol_count: u32 = 0;
     // Each file's own global symbol-index base -- small (one entry per file), kept only so the
     // revindex build below can turn a call's file-local `caller_index` into a global one without
     // re-deriving file ordering from scratch.
@@ -389,23 +396,9 @@ pub fn build_graph_cached(root: &Path) -> Graph {
             let cached = old_cache.remove(&file.relative).unwrap();
             (cached.anchors, cached.calls)
         };
-        let crate_name = crate_of(&file.relative).to_string();
-        let base = symbols.len() as u32;
+        let base = symbol_count;
+        symbol_count += anchors.len() as u32;
         file_bases.insert(file.relative.clone(), base);
-        for (local_index, anchor) in anchors.iter().enumerate() {
-            symbols.push(Symbol {
-                name: anchor.name.clone(),
-                name_lower: anchor.name.to_lowercase(),
-                kind: anchor.kind.clone(),
-                file: file.relative.clone(),
-                crate_name: crate_name.clone(),
-                line: anchor.line,
-                signature: anchor.signature.clone(),
-                local_index: local_index as u32,
-                owner: anchor.owner.clone(),
-                has_self: anchor.has_self,
-            });
-        }
         new_cache.insert(
             file.relative.clone(),
             CachedFile {
@@ -444,6 +437,30 @@ pub fn build_graph_cached(root: &Path) -> Graph {
     } else {
         RevIndex::load(root)
     };
+
+    // The cache is written by now, so each anchor's strings move into its symbol instead of being
+    // held twice.
+    let mut symbols: Vec<Symbol> = Vec::with_capacity(symbol_count as usize);
+    for file in &discovered {
+        let anchors = match new_cache.get_mut(&file.relative) {
+            Some(cached) => std::mem::take(&mut cached.anchors),
+            None => continue,
+        };
+        let crate_name = crate_of(&file.relative).to_string();
+        for (local_index, anchor) in anchors.into_iter().enumerate() {
+            symbols.push(Symbol {
+                name: anchor.name,
+                kind: anchor.kind,
+                file: file.relative.clone(),
+                crate_name: crate_name.clone(),
+                line: anchor.line,
+                signature: anchor.signature,
+                local_index: local_index as u32,
+                owner: anchor.owner,
+                has_self: anchor.has_self,
+            });
+        }
+    }
 
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(symbols.len());
     for (idx, sym) in symbols.iter().enumerate() {
